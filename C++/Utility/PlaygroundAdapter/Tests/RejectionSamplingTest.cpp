@@ -3,7 +3,7 @@
 #include <pylon/PylonImage.h>
 #include "DeviceRuntime/Contract/DeviceImageDiagnostics.h"
 #include "PylonAssemblyRejection.h"
-#include "DeviceRuntime/Contract/SessionFrame.h"
+#include "DeviceRuntime/Contract/DeviceFrame.h"
 
 #include <QObject>
 #include <QtTest>
@@ -81,7 +81,7 @@ private slots:
         auto source = std::make_shared<ScriptedSource>();
         controller.setFrameContextSource(source);
         int published = 0;
-        controller.setFrameConsumer([&](SessionFrame&&, unsigned) { ++published; });
+        controller.setFrameConsumer([&](DeviceFrame&&, unsigned) { ++published; });
         controller.beginRejectionRun(false);
         QVERIFY(!camera._grabCallbacks.empty());
         auto oldCallback = camera._grabCallbacks.begin()->second;

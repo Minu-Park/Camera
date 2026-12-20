@@ -1,7 +1,7 @@
 #include "CameraSourceController.h"
 #include "DeviceRuntime/Contract/HardwareResourceKey.h"
 #include "engine/GraphicsFrame.h"
-#include "DeviceRuntime/Contract/SessionFrame.h"
+#include "DeviceRuntime/Contract/DeviceFrame.h"
 #include "Utility/PlaygroundAdapter/PylonGraphicsFrameStream.h"
 #include <QDebug>
 #include <QJsonDocument>
@@ -136,7 +136,7 @@ void CameraSourceController::beginRejectionRun(const bool single) {
         _camera,
         [this](GraphicsFrame&& payload, unsigned int sourceIndex) {
             if (!_frameConsumer) return;
-            SessionFrame frame;
+            DeviceFrame frame;
             frame.payload = std::move(payload);
             frame.frameSeq = _frameSeq.fetch_add(1, std::memory_order_relaxed);
             _frameConsumer(std::move(frame), sourceIndex);

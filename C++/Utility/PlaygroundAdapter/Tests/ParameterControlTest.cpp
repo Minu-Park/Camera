@@ -2199,7 +2199,7 @@ private slots:
         QVERIFY2(capabilities.single.available, capabilities.single.reason.c_str());
 
         std::atomic<int> frames{0};
-        controller.setFrameConsumer([&frames](SessionFrame&&, unsigned) { frames.fetch_add(1); });
+        controller.setFrameConsumer([&frames](DeviceFrame&&, unsigned) { frames.fetch_add(1); });
         const auto waitFrames = [&](const int minimum) {
             QElapsedTimer timer; timer.start();
             while (frames.load() < minimum && timer.elapsed() < 30000)
