@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Deliver the frame payload and producer sequence through DeviceFrame in the device adapter. Retain an active frame callback until it returns when the consumer is cleared or replaced.
+
 - Share bounded row copies across Stereo images, 2D SDK views and blaze companion images. Padding is skipped and missing bytes remain zero in frame-owned storage.
 
 - Resolve exact Camera parameter targets in one path for reads, writes and commands. Connection, scope and node type checks are shared; operation-specific validation, effects and readback are unchanged.
