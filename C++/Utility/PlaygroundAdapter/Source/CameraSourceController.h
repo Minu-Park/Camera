@@ -300,7 +300,8 @@ private:
     std::shared_ptr<IDevicePluginResourceClaim>* _claim = nullptr;
     QString _claimKey;
     mutable std::mutex _connectionWorkMutex;
-    FrameConsumer _frameConsumer;
+    /** @brief Immutable slot atomically snapshotted per frame so replacement never destroys an entered call. */
+    std::shared_ptr<const FrameConsumer> _frameConsumer;
     std::atomic<bool> _isGrabbing{false};
     std::atomic<uint64_t> _frameSeq{0};
 

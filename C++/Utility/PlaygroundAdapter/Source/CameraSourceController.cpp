@@ -135,11 +135,12 @@ void CameraSourceController::beginRejectionRun(const bool single) {
     _graphicsStream = std::make_unique<PylonGraphicsFrameStream>(
         _camera,
         [this](GraphicsFrame&& payload, unsigned int sourceIndex) {
-            if (!_frameConsumer) return;
+            const auto consumer = std::atomic_load(&_frameConsumer);
+            if (!consumer) return;
             DeviceFrame frame;
             frame.payload = std::move(payload);
             frame.frameSeq = _frameSeq.fetch_add(1, std::memory_order_relaxed);
-            _frameConsumer(std::move(frame), sourceIndex);
+            (*consumer)(std::move(frame), sourceIndex);
         },
         [this](const PylonImageRejection& evidence) { reportImageRejection(evidence); },
         [this](const PylonRangeRejection& evidence) { reportRangeRejection(evidence); },
@@ -235,7 +236,9 @@ bool CameraSourceController::isGrabbing() const {
 }
 
 void CameraSourceController::setFrameConsumer(FrameConsumer consumer) {
-    _frameConsumer = std::move(consumer);
+    std::shared_ptr<const FrameConsumer> slot;
+    if (consumer) slot = std::make_shared<const FrameConsumer>(std::move(consumer));
+    std::atomic_store(&_frameConsumer, std::move(slot));
 }
 
 void CameraSourceController::registerCallbacks() {
