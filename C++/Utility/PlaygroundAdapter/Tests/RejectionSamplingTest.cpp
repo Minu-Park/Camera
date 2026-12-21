@@ -205,13 +205,13 @@ private slots:
     }
 
     void frameConsumerClearRetainsEnteredInvocation() {
+        CallbackLifetimeProbe probe;
         CameraSystem system([](Pylon::DeviceInfoList_t&) {});
         Camera camera(&system);
         CameraSourceController controller(&camera, nullptr, nullptr, nullptr,
             CameraSourceController::InitialTargetsPolicy::Cached, nullptr, nullptr);
         auto source = std::make_shared<ScriptedSource>();
         controller.setFrameContextSource(source);
-        CallbackLifetimeProbe probe;
         probe.oldAction = CallbackLifetimeProbe::OldAction::ClearReentrantly;
         probe.controller = &controller;
         auto sentinel = std::make_shared<LifetimeSentinel>(&probe.oldLifetimeEnds);
@@ -263,13 +263,13 @@ private slots:
     }
 
     void frameConsumerReplacementOverlapsInFlightInvocation() {
+        CallbackLifetimeProbe probe;
         CameraSystem system([](Pylon::DeviceInfoList_t&) {});
         Camera camera(&system);
         CameraSourceController controller(&camera, nullptr, nullptr, nullptr,
             CameraSourceController::InitialTargetsPolicy::Cached, nullptr, nullptr);
         auto source = std::make_shared<ScriptedSource>();
         controller.setFrameContextSource(source);
-        CallbackLifetimeProbe probe;
         probe.oldAction = CallbackLifetimeProbe::OldAction::BlockUntilReleased;
         auto sentinel = std::make_shared<LifetimeSentinel>(&probe.oldLifetimeEnds);
         probe.oldSentinel = sentinel;
