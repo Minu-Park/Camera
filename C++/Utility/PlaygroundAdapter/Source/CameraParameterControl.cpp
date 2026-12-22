@@ -208,17 +208,42 @@ template<class Error>
 DeviceParameterResult failure(const Error& error, DeviceParameterEffect effect) {
     return {DeviceParameterError::BackendFailure, error.what(), effect};
 }
+/** @brief Creates a read-only failed query page bound to the admitted connection. */
+DeviceParameterQueryPage failedQueryPage(const DeviceParameterQueryFilter& filter,
+    DeviceParameterError error, std::string message) {
+    DeviceParameterQueryPage page;
+    page.connectionId = filter.connectionId;
+    page.result = {error, std::move(message), DeviceParameterEffect::None, std::nullopt};
+    return page;
+}
+/** @brief Isolates consumer exceptions after delivering one copied query completion. */
+template<class Callback, class Value>
+void completeQuery(const Callback& callback, Value value) {
+    try { callback(std::move(value)); } catch (...) {}
+}
 bool notifyFeatures(Camera* camera) noexcept {
     try { camera->notifyFeaturesChanged(); return true; }
     catch (...) { return false; }
 }
 }
 
+std::uint64_t CameraSourceController::advanceInventoryRevision() {
+    if (_inventoryRevision == std::numeric_limits<std::uint64_t>::max())
+        _inventoryRevision = 1;
+    else
+        ++_inventoryRevision;
+    return _inventoryRevision;
+}
+
+void CameraSourceController::beginObservationGeneration(std::uint64_t generation) {
+    if (_observedConnectionGeneration == generation) return;
+    _parameterObservations.clear();
+    _observedConnectionGeneration = generation;
+    advanceInventoryRevision();
+}
+
 DeviceParameterDescriptor CameraSourceController::observeParameter(GenApi::INode* node, std::uint64_t generation) {
-    if (_observedConnectionGeneration != generation) {
-        _parameterObservations.clear();
-        _observedConnectionGeneration = generation;
-    }
+    beginObservationGeneration(generation);
     DeviceParameterDescriptor state;
     state.target = {_parameterInstance + ":" + std::to_string(generation), "remote", node->GetName().c_str(), {}};
     state.displayName = node->GetDisplayName().c_str();
@@ -295,6 +320,7 @@ DeviceParameterDescriptor CameraSourceController::observeParameter(GenApi::INode
         if (_parameterRevision == std::numeric_limits<std::uint64_t>::max())
             throw std::runtime_error("Parameter revision exhausted.");
         state.revision = ++_parameterRevision;
+        advanceInventoryRevision();
     }
     _parameterObservations[state.target.name] = state;
     return state;
@@ -319,6 +345,116 @@ DeviceParameterResult CameraSourceController::parameters(std::vector<DeviceParam
     } catch (const Pylon::GenericException& error) { return failure(error, DeviceParameterEffect::None); }
     catch (const std::exception& error) { return failure(error, DeviceParameterEffect::None); }
     catch (...) { return {DeviceParameterError::BackendFailure, "Unexpected SDK failure."}; }
+}
+
+DeviceParameterQueryPage CameraSourceController::queryParameterPage(
+    const DeviceParameterQueryFilter& filter,
+    const std::optional<DeviceParameterQueryContinuation>& continuation) {
+    bool staleConnection = false;
+    std::vector<DeviceParameterDescriptor> observed;
+    bool busy = false;
+    bool accessed = false;
+    try {
+        std::lock_guard<std::mutex> observation(_featureObservationMutex);
+        if (!_camera)
+            return failedQueryPage(filter, DeviceParameterError::Disconnected, "Camera is disconnected.");
+        accessed = _camera->accessFeatures([&](GenApi::INodeMap& map, std::uint64_t generation) {
+            if (filter.connectionId != _parameterInstance + ":" + std::to_string(generation)) {
+                staleConnection = true;
+                return;
+            }
+            beginObservationGeneration(generation);
+            const bool scopeMatches = filter.scope.empty() || filter.scope == "remote";
+            if (!scopeMatches) return;
+            if (!filter.name.empty()) {
+                auto* node = map.GetNode(filter.name.c_str());
+                const bool exact = node && std::string(node->GetName().c_str()) == filter.name
+                    && supported(node);
+                if (exact) {
+                    observed.push_back(observeParameter(node, generation));
+                } else {
+                    const auto found = _parameterObservations.find(filter.name);
+                    if (found != _parameterObservations.end()) {
+                        _parameterObservations.erase(found);
+                        advanceInventoryRevision();
+                    }
+                }
+                return;
+            }
+            GenApi::NodeList_t nodes;
+            map.GetNodes(nodes);
+            std::set<std::string> seen;
+            for (auto* node : nodes) {
+                if (!supported(node)) continue;
+                auto descriptor = observeParameter(node, generation);
+                seen.insert(descriptor.target.name);
+                observed.push_back(std::move(descriptor));
+            }
+            bool removed = false;
+            for (auto it = _parameterObservations.begin(); it != _parameterObservations.end();) {
+                if (seen.count(it->first)) {
+                    ++it;
+                    continue;
+                }
+                it = _parameterObservations.erase(it);
+                removed = true;
+            }
+            if (removed) advanceInventoryRevision();
+        }, &busy);
+        if (!accessed)
+            return failedQueryPage(filter,
+                busy ? DeviceParameterError::Busy : DeviceParameterError::Disconnected,
+                busy ? "Camera feature/lifecycle work is busy." : "Camera is disconnected.");
+        if (staleConnection)
+            return failedQueryPage(filter, DeviceParameterError::Conflict, "Camera connection changed.");
+        if (_inventoryRevision == 0)
+            return failedQueryPage(filter, DeviceParameterError::BackendFailure,
+                "The camera inventory revision is unavailable.");
+        if (continuation && continuation->revision != _inventoryRevision)
+            return failedQueryPage(filter, DeviceParameterError::Conflict,
+                "The query continuation revision is stale.");
+        std::sort(observed.begin(), observed.end(),
+            [](const auto& a, const auto& b) { return a.target.name < b.target.name; });
+        std::vector<DeviceParameterDescriptor> matches;
+        matches.reserve(observed.size());
+        for (const auto& descriptor : observed) {
+            if (!filter.scope.empty() && descriptor.target.scope != filter.scope) continue;
+            if (!filter.name.empty() && descriptor.target.name != filter.name) continue;
+            matches.push_back(descriptor);
+        }
+        const auto offset = continuation ? continuation->nextOffset : std::uint64_t(0);
+        if (offset > static_cast<std::uint64_t>(matches.size()))
+            return failedQueryPage(filter, DeviceParameterError::Conflict,
+                "The query continuation offset is outside the inventory.");
+        DeviceParameterQueryPage page;
+        page.connectionId = filter.connectionId;
+        page.revision = _inventoryRevision;
+        page.offset = offset;
+        const auto start = static_cast<std::size_t>(offset);
+        const auto finish = std::min(matches.size(),
+            start + std::min(deviceParameterQueryPageLimit, matches.size() - start));
+        for (auto index = start; index < finish; ++index)
+            page.parameters.push_back(std::move(matches[index]));
+        const auto nextOffset = offset + static_cast<std::uint64_t>(page.parameters.size());
+        if (nextOffset < static_cast<std::uint64_t>(matches.size())) {
+            DeviceParameterQueryContinuation next;
+            next.filter = filter;
+            next.revision = page.revision;
+            next.nextOffset = nextOffset;
+            page.continuation = std::move(next);
+        }
+        std::string reason;
+        if (!deviceParameterQueryPageValid(filter, continuation, page, &reason))
+            return failedQueryPage(filter, DeviceParameterError::BackendFailure,
+                "The camera produced an invalid parameter query page: " + reason);
+        return page;
+    } catch (const Pylon::GenericException& error) {
+        return failedQueryPage(filter, DeviceParameterError::BackendFailure, error.what());
+    } catch (const std::exception& error) {
+        return failedQueryPage(filter, DeviceParameterError::BackendFailure, error.what());
+    } catch (...) {
+        return failedQueryPage(filter, DeviceParameterError::BackendFailure, "Unexpected SDK failure.");
+    }
 }
 
 GenApi::INode* CameraSourceController::resolveParameterTarget(GenApi::INodeMap& map, std::uint64_t generation,
@@ -462,6 +598,28 @@ DeviceParameterResult CameraSourceController::requestExecuteParameter(DevicePara
     if (!completion) return {DeviceParameterError::InvalidArgument, "Missing completion callback."};
     return scheduleParameterWork([this, target = std::move(target), revision, completion = std::move(completion)] {
         completion(executeParameter(target, revision));
+    });
+}
+
+DeviceParameterResult CameraSourceController::requestParameterPage(DeviceParameterQueryFilter filter,
+    std::optional<DeviceParameterQueryContinuation> continuation, QueryCompletion completion) {
+    if (!completion) return {DeviceParameterError::InvalidArgument, "Missing completion callback."};
+    std::string reason;
+    if (!deviceParameterQueryRequestValid(filter, continuation, &reason))
+        return {DeviceParameterError::InvalidArgument,
+            reason.empty() ? "The parameter query is invalid." : reason,
+            DeviceParameterEffect::None, std::nullopt};
+    return scheduleParameterWork([this, filter = std::move(filter),
+        continuation = std::move(continuation), completion = std::move(completion)] {
+        DeviceParameterQueryPage page;
+        try {
+            page = queryParameterPage(filter, continuation);
+        } catch (const std::exception& error) {
+            page = failedQueryPage(filter, DeviceParameterError::BackendFailure, error.what());
+        } catch (...) {
+            page = failedQueryPage(filter, DeviceParameterError::BackendFailure, "Unexpected SDK failure.");
+        }
+        completeQuery(completion, std::move(page));
     });
 }
 

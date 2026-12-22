@@ -5,6 +5,7 @@
 #include "DeviceRuntime/Contract/DeviceImageDiagnostics.h"
 #include "DeviceRuntime/Contract/DeviceRuntime.h"
 #include "DeviceRuntime/Contract/DeviceParameterControl.h"
+#include "DeviceRuntime/Contract/DeviceParameterQuery.h"
 #include "DeviceRuntime/Contract/FrameContextClient.h"
 #include <condition_variable>
 #include <chrono>
@@ -77,14 +78,16 @@ private:
     bool _closed = false;
 };
 
-class CameraSourceController : public AbstractSourceController, public IDeviceParameterControl, public IDeviceConnectionControl,
+class CameraSourceController : public AbstractSourceController, public IDeviceParameterControl,
+                               public IDeviceParameterQuery, public IDeviceConnectionControl,
                                public IFrameContextClient {
     Q_OBJECT
-    Q_INTERFACES(IDeviceParameterControl IDeviceConnectionControl IFrameContextClient)
+    Q_INTERFACES(IDeviceParameterControl IDeviceParameterQuery IDeviceConnectionControl IFrameContextClient)
 public:
     void setFrameContextSource(std::shared_ptr<GraphicsFrameContextSource> source) override;
     using Completion = IDeviceParameterControl::Completion;
     using ChangeListener = IDeviceParameterControl::ChangeListener;
+    using QueryCompletion = IDeviceParameterQuery::PageCompletion;
     using TargetsCompletion = IDeviceConnectionControl::TargetsCompletion;
     enum class InitialTargetsPolicy { Cached, WaitForInitialDiscovery };
     /**
@@ -149,6 +152,10 @@ public:
     /** @brief Stops one subscription after its in-flight delivery drains. */
     DeviceParameterResult releaseParameterChanges(std::string connectionId,
         std::string subscriptionId, Completion completion) override;
+    /** @brief Copies one bounded page from the exact live connection and optional scope/name. */
+    DeviceParameterResult requestParameterPage(DeviceParameterQueryFilter filter,
+        std::optional<DeviceParameterQueryContinuation> continuation,
+        QueryCompletion completion) override;
     /** @brief Declares Single from the observed AcquisitionMode and Live as continuous. */
     DeviceConnectionCapabilities connectionCapabilities() const override;
     /** @brief Waits for startup discovery on the initial target observation, then copies the
@@ -263,11 +270,19 @@ private:
         const DeviceParameterTarget& target, DeviceParameterResult& refusal) const;
     /** @brief Assigns observed revisions while holding the owning camera/node-map locks. */
     DeviceParameterDescriptor observeParameter(GenApi::INode* node, std::uint64_t generation);
+    /** @brief Starts a new connection observation and advances the coherent inventory revision. */
+    void beginObservationGeneration(std::uint64_t generation);
+    /** @brief Advances the nonzero coherent revision under the feature observation lock. */
+    std::uint64_t advanceInventoryRevision();
+    /** @brief Builds one bounded query page under the feature observation lock. */
+    DeviceParameterQueryPage queryParameterPage(const DeviceParameterQueryFilter& filter,
+        const std::optional<DeviceParameterQueryContinuation>& continuation);
     /** @brief Performs validation, SDK mutation and readback under the owning locks. */
     DeviceParameterResult changeParameter(const DeviceParameterTarget& target,
         const std::optional<DeviceParameterValue>& value, std::optional<std::uint64_t> revision);
     std::string _parameterInstance;
     std::uint64_t _parameterRevision = 0;
+    std::uint64_t _inventoryRevision = 0;
     std::uint64_t _observedConnectionGeneration = 0;
     std::map<std::string, DeviceParameterDescriptor> _parameterObservations;
     /** @brief Serializes change observation with API feature work and connection changes. */

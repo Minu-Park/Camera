@@ -3,6 +3,8 @@
 #include <GenApi/NodeMapRef.h>
 #include "Tools/ToolProvider.h"
 #include "CameraSystem.h"
+#include "DeviceRuntime/Contract/DeviceCapabilityCatalog.h"
+#include "DeviceRuntime/Contract/DeviceParameterQuery.h"
 #include "DeviceRuntime/Contract/HardwareResourceKey.h"
 #include <QSet>
 #include <QtTest>
@@ -371,6 +373,62 @@ int busyAdmissions(Camera& camera, const int probes, const int spacingMs)
         std::this_thread::sleep_for(std::chrono::milliseconds(spacingMs));
     }
     return busyCount;
+}
+
+bool sameDescriptor(const DeviceParameterDescriptor& a, const DeviceParameterDescriptor& b)
+{
+    return a.target.connectionId == b.target.connectionId
+        && a.target.scope == b.target.scope
+        && a.target.name == b.target.name
+        && a.target.selectors == b.target.selectors
+        && a.revision == b.revision
+        && a.kind == b.kind
+        && a.displayName == b.displayName
+        && a.description == b.description
+        && a.unit == b.unit
+        && a.available == b.available
+        && a.readable == b.readable
+        && a.writable == b.writable
+        && a.unavailableReason == b.unavailableReason
+        && a.observationError == b.observationError
+        && a.value == b.value
+        && a.integerMinimum == b.integerMinimum
+        && a.integerMaximum == b.integerMaximum
+        && a.integerIncrement == b.integerIncrement
+        && a.floatMinimum == b.floatMinimum
+        && a.floatMaximum == b.floatMaximum
+        && a.floatIncrement == b.floatIncrement
+        && a.enumEntries == b.enumEntries
+        && a.categoryPath == b.categoryPath
+        && a.visibility == b.visibility
+        && a.representation == b.representation
+        && a.selectorRelations == b.selectorRelations
+        && a.producerShared == b.producerShared;
+}
+
+struct QueryResult {
+    DeviceParameterResult admission;
+    DeviceParameterQueryPage page;
+    bool completed = false;
+};
+
+QueryResult runQuery(CameraSourceController& controller, DeviceParameterQueryFilter filter,
+    std::optional<DeviceParameterQueryContinuation> continuation = std::nullopt)
+{
+    auto promise = std::make_shared<std::promise<DeviceParameterQueryPage>>();
+    auto future = promise->get_future();
+    QueryResult result;
+    result.admission = controller.requestParameterPage(std::move(filter), std::move(continuation),
+        [promise](DeviceParameterQueryPage page) {
+            try { promise->set_value(std::move(page)); } catch (...) {}
+        });
+    if (result.admission.error == DeviceParameterError::None
+        && future.wait_for(std::chrono::seconds(30)) == std::future_status::ready) {
+        result.page = future.get();
+        result.completed = true;
+    }
+    QCoreApplication::processEvents();
+    return result;
 }
 
 } // namespace
@@ -2265,6 +2323,475 @@ private slots:
             DeviceConnectionError::None);
         }
         system.removeCamera(camera);
+    }
+
+    void parameterQueryAdmissionAndCapability() {
+        using Error = DeviceParameterError;
+        using Effect = DeviceParameterEffect;
+        auto* camera = _system->addCamera(); QVERIFY(camera);
+        auto controller = std::make_unique<CameraSourceController>(camera);
+        auto* query = qobject_cast<IDeviceParameterQuery*>(controller.get());
+        QVERIFY(query != nullptr);
+        QVERIFY(qobject_cast<IDeviceParameterControl*>(controller.get()) != nullptr);
+        QVERIFY(qobject_cast<IDeviceParameterBatch*>(controller.get()) == nullptr);
+        QVERIFY(qobject_cast<IDeviceEventSource*>(controller.get()) == nullptr);
+        QVERIFY(qobject_cast<IDeviceStructuredValue*>(controller.get()) == nullptr);
+
+        DeviceCapabilityCatalog catalog;
+        DeviceCapabilityCatalogError error;
+        QVERIFY(discoverDeviceCapabilities(nullptr, controller.get(), "connection", 1, {}, &catalog, &error));
+        const auto* descriptor = catalog.find(DeviceCapabilityKeys::ParameterQuery);
+        QVERIFY(descriptor != nullptr);
+        QVERIFY(descriptor->available);
+        QCOMPARE(descriptor->major, std::uint16_t{1});
+        QCOMPARE(descriptor->minor, std::uint16_t{0});
+        QCOMPARE(descriptor->dependencies.size(), std::size_t{1});
+        QCOMPARE(descriptor->dependencies.front().key,
+            std::string(DeviceCapabilityKeys::Parameters));
+        QCOMPARE(descriptor->dependencies.front().major, std::uint16_t{1});
+        QVERIFY(catalog.check(DeviceCapabilityKeys::ParameterQuery, 1).available());
+        QCOMPARE(catalog.check(DeviceCapabilityKeys::ParameterBatch, 1).status,
+            DeviceCapabilityStatus::Absent);
+        QCOMPARE(catalog.check(DeviceCapabilityKeys::Events, 1).status,
+            DeviceCapabilityStatus::Absent);
+        QCOMPARE(catalog.check(DeviceCapabilityKeys::StructuredValues, 1).status,
+            DeviceCapabilityStatus::Absent);
+
+        int completions = 0;
+        auto done = [&](DeviceParameterQueryPage) { ++completions; };
+        const auto noCompletion = controller->requestParameterPage(
+            {"id", "remote", ""}, std::nullopt, {});
+        QCOMPARE(noCompletion.error, Error::InvalidArgument);
+        QCOMPARE(noCompletion.effect, Effect::None);
+        QVERIFY(!noCompletion.descriptor);
+        const auto checkInvalid = [&](const DeviceParameterQueryFilter& filter,
+            const std::optional<DeviceParameterQueryContinuation>& continuation) {
+            const auto result = controller->requestParameterPage(filter, continuation, done);
+            QCOMPARE(result.error, Error::InvalidArgument);
+            QCOMPARE(result.effect, Effect::None);
+            QVERIFY(!result.descriptor);
+        };
+        checkInvalid({"", "remote", ""}, std::nullopt);
+        checkInvalid({"id", "", "Width"}, std::nullopt);
+        checkInvalid({"id", "remote", std::string(deviceParameterQueryNameLimit + 1, 'a')},
+            std::nullopt);
+        checkInvalid({"id", std::string(deviceParameterQueryScopeLimit + 1, 'a'), ""}, std::nullopt);
+        checkInvalid({std::string("id\0x", 4), "remote", ""}, std::nullopt);
+        DeviceParameterQueryContinuation mismatched;
+        mismatched.filter = {"id", "remote", ""};
+        mismatched.revision = 1;
+        mismatched.nextOffset = 1;
+        checkInvalid({"id", "transport", ""}, mismatched);
+        DeviceParameterQueryContinuation zeroRevision = mismatched;
+        zeroRevision.revision = 0;
+        checkInvalid({"id", "remote", ""}, zeroRevision);
+        DeviceParameterQueryContinuation zeroOffset = mismatched;
+        zeroOffset.nextOffset = 0;
+        checkInvalid({"id", "remote", ""}, zeroOffset);
+        QCOMPARE(completions, 0);
+
+        auto promise = std::make_shared<std::promise<DeviceParameterQueryPage>>();
+        auto future = promise->get_future();
+        const auto disconnected = controller->requestParameterPage({"id", "remote", ""},
+            std::nullopt, [promise](DeviceParameterQueryPage page) {
+                promise->set_value(std::move(page));
+            });
+        QCOMPARE(disconnected.error, Error::None);
+        QCOMPARE(disconnected.effect, Effect::None);
+        QVERIFY(!disconnected.descriptor);
+        QVERIFY(future.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        const auto failed = future.get();
+        QCOMPARE(failed.result.error, Error::Disconnected);
+        QCOMPARE(failed.result.effect, Effect::None);
+        QVERIFY(!failed.result.descriptor);
+        QCOMPARE(failed.connectionId, std::string("id"));
+        QVERIFY(failed.parameters.empty());
+        QVERIFY(!failed.continuation);
+        QCoreApplication::processEvents();
+
+        // A consumer exception must not terminate the worker or redeliver the completion.
+        std::atomic<int> callbacks{0};
+        std::promise<void> completedOnce;
+        auto onceFuture = completedOnce.get_future();
+        QCOMPARE(controller->requestParameterPage({"id", "remote", ""}, std::nullopt,
+            [&](DeviceParameterQueryPage) {
+                if (++callbacks == 1) completedOnce.set_value();
+                throw std::runtime_error("consumer completion failed");
+            }).error, Error::None);
+        QVERIFY(onceFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
+        controller.reset(); // Drain the accepted worker before checking the callback count.
+        QCOMPARE(callbacks.load(), 1);
+        _system->removeCamera(camera);
+    }
+    void parameterQueryFiltersPaginationAndNoEffects() {
+        using Error = DeviceParameterError;
+        using Effect = DeviceParameterEffect;
+        qputenv("PYLON_CAMEMU", "1");
+        auto& system = *_system;
+        const auto emulator = findEmulator(system);
+        if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
+        auto* camera = system.addCamera(); QVERIFY(camera);
+        const CameraCleanupGuard cleanup{system, camera};
+        CameraSourceController controller(camera);
+        auto* query = qobject_cast<IDeviceParameterQuery*>(&controller); QVERIFY(query);
+        QVERIFY(camera->open(emulator));
+        std::vector<DeviceParameterDescriptor> inventory;
+        const auto listed = controller.parameters(&inventory);
+        QVERIFY2(listed.error == Error::None, listed.message.c_str());
+        QVERIFY(!inventory.empty());
+        const auto connectionId = inventory.front().target.connectionId;
+        QVERIFY2(inventory.size() > deviceParameterQueryPageLimit,
+            "The emulator does not expose more than one query page.");
+
+        const DeviceParameterQueryFilter allFilter{connectionId, "remote", ""};
+        const auto first = runQuery(controller, allFilter);
+        QVERIFY(first.completed);
+        QCOMPARE(first.admission.error, Error::None);
+        QCOMPARE(first.admission.effect, Effect::None);
+        QVERIFY(!first.admission.descriptor);
+        QCOMPARE(first.page.result.error, Error::None);
+        QCOMPARE(first.page.result.effect, Effect::None);
+        QVERIFY(!first.page.result.descriptor);
+        QCOMPARE(first.page.connectionId, connectionId);
+        QVERIFY(first.page.revision > 0);
+        QCOMPARE(first.page.offset, std::uint64_t{0});
+        QCOMPARE(first.page.parameters.size(), deviceParameterQueryPageLimit);
+        QVERIFY(first.page.continuation.has_value());
+        QVERIFY(first.page.continuation->filter == allFilter);
+        QCOMPARE(first.page.continuation->revision, first.page.revision);
+        QCOMPARE(first.page.continuation->nextOffset, std::uint64_t{128});
+        for (std::size_t index = 0; index < first.page.parameters.size(); ++index)
+            QVERIFY2(sameDescriptor(first.page.parameters[index], inventory[index]),
+                first.page.parameters[index].target.name.c_str());
+
+        std::vector<DeviceParameterDescriptor> collected = first.page.parameters;
+        std::optional<DeviceParameterQueryContinuation> continuation = first.page.continuation;
+        std::uint64_t expectedOffset = deviceParameterQueryPageLimit;
+        while (continuation) {
+            const auto next = runQuery(controller, allFilter, continuation);
+            QVERIFY(next.completed);
+            QCOMPARE(next.admission.error, Error::None);
+            QCOMPARE(next.page.result.error, Error::None);
+            QCOMPARE(next.page.result.effect, Effect::None);
+            QVERIFY(!next.page.result.descriptor);
+            QCOMPARE(next.page.connectionId, connectionId);
+            QCOMPARE(next.page.revision, first.page.revision);
+            QCOMPARE(next.page.offset, expectedOffset);
+            QVERIFY(!next.page.parameters.empty());
+            QVERIFY(next.page.parameters.size() <= deviceParameterQueryPageLimit);
+            for (const auto& descriptor : next.page.parameters) collected.push_back(descriptor);
+            expectedOffset += next.page.parameters.size();
+            if (next.page.continuation) {
+                QVERIFY(next.page.continuation->filter == allFilter);
+                QCOMPARE(next.page.continuation->revision, next.page.revision);
+                QCOMPARE(next.page.continuation->nextOffset, expectedOffset);
+            }
+            continuation = next.page.continuation;
+        }
+        QCOMPARE(collected.size(), inventory.size());
+        for (std::size_t index = 0; index < collected.size(); ++index)
+            QVERIFY2(sameDescriptor(collected[index], inventory[index]),
+                collected[index].target.name.c_str());
+
+        const auto fresh = runQuery(controller, allFilter);
+        QVERIFY(fresh.completed);
+        QCOMPARE(fresh.page.result.error, Error::None);
+        QCOMPARE(fresh.page.revision, first.page.revision);
+        QCOMPARE(fresh.page.parameters.size(), deviceParameterQueryPageLimit);
+        QVERIFY(fresh.page.continuation.has_value());
+        QCOMPARE(fresh.page.continuation->nextOffset, std::uint64_t{128});
+
+        const auto width = std::find_if(inventory.cbegin(), inventory.cend(),
+            [](const auto& descriptor) { return descriptor.target.name == "Width"; });
+        QVERIFY(width != inventory.cend());
+        const auto named = runQuery(controller, {connectionId, "remote", "Width"});
+        QVERIFY(named.completed);
+        QCOMPARE(named.page.result.error, Error::None);
+        QCOMPARE(named.page.result.effect, Effect::None);
+        QVERIFY(!named.page.result.descriptor);
+        QCOMPARE(named.page.revision, first.page.revision);
+        QCOMPARE(named.page.parameters.size(), std::size_t{1});
+        QVERIFY(sameDescriptor(named.page.parameters.front(), *width));
+        QVERIFY(!named.page.continuation);
+
+        const auto selector = std::find_if(inventory.cbegin(), inventory.cend(),
+            [](const auto& descriptor) { return !descriptor.target.selectors.empty(); });
+        QVERIFY2(selector != inventory.cend(), "No descriptor carried selector context.");
+        const auto selected = runQuery(controller,
+            {connectionId, "remote", selector->target.name});
+        QVERIFY(selected.completed);
+        QCOMPARE(selected.page.result.error, Error::None);
+        QCOMPARE(selected.page.parameters.size(), std::size_t{1});
+        QVERIFY(!selected.page.parameters.front().target.selectors.empty());
+        QVERIFY(sameDescriptor(selected.page.parameters.front(), *selector));
+
+        const std::vector<DeviceParameterQueryFilter> emptyFilters{
+            {connectionId, "remote", "width"},
+            {connectionId, "remote", "*"},
+            {connectionId, "Remote", ""},
+            {connectionId, "rem*", ""},
+            {connectionId, "transport", ""},
+            {connectionId, "transport", "Width"},
+            {connectionId, "remote", "Width*"},
+        };
+        for (const auto& filter : emptyFilters) {
+            const auto empty = runQuery(controller, filter);
+            QVERIFY(empty.completed);
+            QCOMPARE(empty.admission.error, Error::None);
+            QCOMPARE(empty.page.result.error, Error::None);
+            QCOMPARE(empty.page.result.effect, Effect::None);
+            QVERIFY(empty.page.parameters.empty());
+            QVERIFY(!empty.page.continuation);
+            QCOMPARE(empty.page.connectionId, connectionId);
+            QVERIFY(empty.page.revision > 0);
+            QCOMPARE(empty.page.revision, first.page.revision);
+        }
+
+        // Queries are read-only and preserve the live connection's scalar state.
+        QVERIFY(!controller.isGrabbing());
+        std::vector<DeviceParameterDescriptor> after;
+        const auto listedAfter = controller.parameters(&after);
+        QCOMPARE(listedAfter.error, Error::None);
+        QCOMPARE(after.size(), inventory.size());
+        for (std::size_t index = 0; index < after.size(); ++index)
+            QVERIFY2(sameDescriptor(after[index], inventory[index]),
+                after[index].target.name.c_str());
+        camera->close();
+    }
+    void parameterQueryRevisionChangeAndControl() {
+        using Error = DeviceParameterError;
+        using Effect = DeviceParameterEffect;
+        qputenv("PYLON_CAMEMU", "1");
+        auto& system = *_system;
+        const auto emulator = findEmulator(system);
+        if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
+        auto* camera = system.addCamera(); QVERIFY(camera);
+        const CameraCleanupGuard cleanup{system, camera};
+        CameraSourceController controller(camera);
+        QVERIFY(camera->open(emulator));
+        std::vector<DeviceParameterDescriptor> inventory;
+        const auto listed = controller.parameters(&inventory);
+        QVERIFY2(listed.error == Error::None, listed.message.c_str());
+        QVERIFY(!inventory.empty());
+        const auto connectionId = inventory.front().target.connectionId;
+        const DeviceParameterQueryFilter allFilter{connectionId, "remote", ""};
+        const auto first = runQuery(controller, allFilter);
+        QVERIFY(first.completed);
+        QCOMPARE(first.page.result.error, Error::None);
+        QVERIFY(first.page.continuation.has_value());
+
+        std::uint64_t maximumRevision = 0;
+        for (const auto& descriptor : inventory)
+            maximumRevision = std::max(maximumRevision, descriptor.revision);
+        std::optional<WritableCandidate> candidate;
+        for (const auto& descriptor : inventory) {
+            if (descriptor.revision >= maximumRevision) continue;
+            candidate = writableChange(descriptor);
+            if (candidate) break;
+        }
+        QVERIFY2(candidate.has_value(), "No writable leaf below the maximum revision was found.");
+        const auto changedName = candidate->descriptor.target.name;
+        const auto initialExact = runQuery(controller, {connectionId, "remote", changedName});
+        QVERIFY(initialExact.completed);
+        QCOMPARE(initialExact.page.result.error, Error::None);
+        QCOMPARE(initialExact.page.parameters.size(), std::size_t{1});
+        const auto before = initialExact.page.parameters.front();
+        QVERIFY(before.revision < maximumRevision);
+        const auto initialInventoryRevision = first.page.revision;
+
+        const auto written = controller.writeParameter(candidate->descriptor.target,
+            candidate->value, candidate->descriptor.revision);
+        QVERIFY2(written.error == Error::None, written.message.c_str());
+        QCOMPARE(written.effect, Effect::Applied);
+        QVERIFY(written.descriptor && written.descriptor->value);
+
+        const auto stale = runQuery(controller, allFilter, *first.page.continuation);
+        QVERIFY(stale.completed);
+        QCOMPARE(stale.page.result.error, Error::Conflict);
+        QCOMPARE(stale.page.result.effect, Effect::None);
+        QVERIFY(!stale.page.result.descriptor);
+        QCOMPARE(stale.page.connectionId, connectionId);
+        QVERIFY(stale.page.parameters.empty());
+        QVERIFY(!stale.page.continuation);
+
+        const auto fresh = runQuery(controller, allFilter);
+        QVERIFY(fresh.completed);
+        QCOMPARE(fresh.page.result.error, Error::None);
+        QVERIFY(fresh.page.revision > initialInventoryRevision);
+        QVERIFY(fresh.page.continuation.has_value());
+
+        const auto after = runQuery(controller, {connectionId, "remote", changedName});
+        QVERIFY(after.completed);
+        QCOMPARE(after.page.result.error, Error::None);
+        QCOMPARE(after.page.parameters.size(), std::size_t{1});
+        const auto changed = after.page.parameters.front();
+        QCOMPARE(changed.revision, written.descriptor->revision);
+        QVERIFY(changed.revision > before.revision);
+        QVERIFY(changed.value == written.descriptor->value);
+        const auto reread = controller.readParameter(changed.target);
+        QVERIFY(reread.descriptor.has_value());
+        QCOMPARE(reread.descriptor->revision, changed.revision);
+        QVERIFY(reread.descriptor->value == changed.value);
+
+        const auto width = std::find_if(inventory.cbegin(), inventory.cend(),
+            [](const auto& descriptor) { return descriptor.target.name == "Width"; });
+        QVERIFY(width != inventory.cend());
+        const auto beforeAvailability = runQuery(controller, {connectionId, "remote", "Width"});
+        QVERIFY(beforeAvailability.completed);
+        QCOMPARE(beforeAvailability.page.result.error, Error::None);
+        QCOMPARE(beforeAvailability.page.parameters.size(), std::size_t{1});
+        QVERIFY(beforeAvailability.page.parameters.front().available);
+        const auto availabilityRevision = beforeAvailability.page.revision;
+        bool imposed = false;
+        QVERIFY(camera->accessFeatures([&](GenApi::INodeMap& map, std::uint64_t) {
+            auto* node = map.GetNode("Width");
+            if (!node) return;
+            node->ImposeAccessMode(GenApi::NA);
+            imposed = node->GetAccessMode() == GenApi::NA;
+        }));
+        QVERIFY(imposed);
+        const auto unavailable = runQuery(controller, {connectionId, "remote", "Width"});
+        QVERIFY(unavailable.completed);
+        QCOMPARE(unavailable.page.result.error, Error::None);
+        QCOMPARE(unavailable.page.parameters.size(), std::size_t{1});
+        QVERIFY(!unavailable.page.parameters.front().available);
+        QVERIFY(unavailable.page.revision > availabilityRevision);
+        const auto staleFull = runQuery(controller, allFilter,
+            DeviceParameterQueryContinuation{allFilter, fresh.page.revision, 128});
+        QVERIFY(staleFull.completed);
+        QCOMPARE(staleFull.page.result.error, Error::Conflict);
+        QVERIFY(staleFull.page.parameters.empty());
+        QVERIFY(!staleFull.page.continuation);
+        QVERIFY(camera->accessFeatures([&](GenApi::INodeMap& map, std::uint64_t) {
+            auto* node = map.GetNode("Width");
+            if (node) node->ImposeAccessMode(width->writable ? GenApi::RW : GenApi::RO);
+        }));
+        QVERIFY(!controller.isGrabbing());
+        camera->close();
+    }
+    void parameterQueryReconnectAndStaleConnections() {
+        using Error = DeviceParameterError;
+        using Effect = DeviceParameterEffect;
+        qputenv("PYLON_CAMEMU", "1");
+        auto& system = *_system;
+        const auto emulator = findEmulator(system);
+        if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
+        auto* camera = system.addCamera(); QVERIFY(camera);
+        const CameraCleanupGuard cleanup{system, camera};
+        CameraSourceController controller(camera);
+        QVERIFY(camera->open(emulator));
+        std::vector<DeviceParameterDescriptor> inventory;
+        QVERIFY(controller.parameters(&inventory).error == Error::None);
+        QVERIFY(!inventory.empty());
+        const auto connectionId = inventory.front().target.connectionId;
+        const DeviceParameterQueryFilter allFilter{connectionId, "remote", ""};
+        const auto first = runQuery(controller, allFilter);
+        QVERIFY(first.completed);
+        QCOMPARE(first.page.result.error, Error::None);
+        QVERIFY(first.page.continuation.has_value());
+
+        const auto wrong = runQuery(controller, {connectionId + ":stale", "remote", ""});
+        QVERIFY(wrong.completed);
+        QCOMPARE(wrong.page.result.error, Error::Conflict);
+        QCOMPARE(wrong.page.result.effect, Effect::None);
+        QVERIFY(!wrong.page.result.descriptor);
+        QCOMPARE(wrong.page.connectionId, connectionId + ":stale");
+        QVERIFY(wrong.page.parameters.empty());
+        QVERIFY(!wrong.page.continuation);
+        const auto wrongScope = runQuery(controller,
+            {connectionId + ":stale", "transport", ""});
+        QVERIFY(wrongScope.completed);
+        QCOMPARE(wrongScope.page.result.error, Error::Conflict);
+        QVERIFY(wrongScope.page.parameters.empty());
+
+        camera->close();
+        const auto disconnected = runQuery(controller, allFilter, *first.page.continuation);
+        QVERIFY(disconnected.completed);
+        QCOMPARE(disconnected.page.result.error, Error::Disconnected);
+        QCOMPARE(disconnected.page.result.effect, Effect::None);
+        QVERIFY(!disconnected.page.result.descriptor);
+        QCOMPARE(disconnected.page.connectionId, connectionId);
+        QVERIFY(disconnected.page.parameters.empty());
+        QVERIFY(!disconnected.page.continuation);
+
+        QVERIFY(camera->open(emulator));
+        std::vector<DeviceParameterDescriptor> reconnected;
+        QVERIFY(controller.parameters(&reconnected).error == Error::None);
+        QVERIFY(!reconnected.empty());
+        const auto newConnectionId = reconnected.front().target.connectionId;
+        QVERIFY(newConnectionId != connectionId);
+        const DeviceParameterQueryFilter newFilter{newConnectionId, "remote", ""};
+
+        const auto staleConnection = runQuery(controller, allFilter, *first.page.continuation);
+        QVERIFY(staleConnection.completed);
+        QCOMPARE(staleConnection.page.result.error, Error::Conflict);
+        QVERIFY(staleConnection.page.parameters.empty());
+        QVERIFY(!staleConnection.page.continuation);
+
+        const auto staleRevision = runQuery(controller, newFilter,
+            DeviceParameterQueryContinuation{newFilter, first.page.revision, 1});
+        QVERIFY(staleRevision.completed);
+        QCOMPARE(staleRevision.page.result.error, Error::Conflict);
+        QCOMPARE(staleRevision.page.connectionId, newConnectionId);
+        QVERIFY(staleRevision.page.parameters.empty());
+        QVERIFY(!staleRevision.page.continuation);
+
+        const auto fresh = runQuery(controller, newFilter);
+        QVERIFY(fresh.completed);
+        QCOMPARE(fresh.page.result.error, Error::None);
+        QCOMPARE(fresh.page.connectionId, newConnectionId);
+        QVERIFY(fresh.page.revision != first.page.revision);
+        QVERIFY(fresh.page.revision > first.page.revision);
+        QVERIFY(fresh.page.continuation.has_value());
+        for (const auto& descriptor : fresh.page.parameters)
+            QCOMPARE(descriptor.target.connectionId, newConnectionId);
+        const auto next = runQuery(controller, newFilter, *fresh.page.continuation);
+        QVERIFY(next.completed);
+        QCOMPARE(next.page.result.error, Error::None);
+        QCOMPARE(next.page.revision, fresh.page.revision);
+        QCOMPARE(next.page.offset, std::uint64_t{128});
+        camera->close();
+    }
+    void parameterQueryTeardownAndCallbackDrain() {
+        using Error = DeviceParameterError;
+        auto* camera = _system->addCamera(); QVERIFY(camera);
+        {
+            auto controller = std::make_unique<CameraSourceController>(camera);
+            auto* query = qobject_cast<IDeviceParameterQuery*>(controller.get());
+            QVERIFY(query != nullptr);
+            std::atomic<int> started{0}, completed{0}, refusedCallbacks{0};
+            std::promise<void> allEntered, release;
+            auto entered = allEntered.get_future();
+            auto released = release.get_future().share();
+            for (int index = 0; index < 8; ++index) {
+                const auto admitted = query->requestParameterPage({"id", "remote", ""},
+                    std::nullopt, [&](DeviceParameterQueryPage page) {
+                        if (++started == 8) allEntered.set_value();
+                        released.wait();
+                        if (page.result.error == Error::Disconnected) ++completed;
+                        throw std::runtime_error("consumer completion failed");
+                    });
+                QCOMPARE(admitted.error, Error::None);
+                QCOMPARE(admitted.effect, DeviceParameterEffect::None);
+                QVERIFY(!admitted.descriptor);
+            }
+            const bool ready = entered.wait_for(std::chrono::seconds(5))
+                == std::future_status::ready;
+            if (!ready) release.set_value();
+            QVERIFY(ready);
+            const auto refused = query->requestParameterPage({"id", "remote", ""},
+                std::nullopt, [&](DeviceParameterQueryPage) { ++refusedCallbacks; });
+            QCOMPARE(refused.error, Error::Busy);
+            QCOMPARE(refused.effect, DeviceParameterEffect::None);
+            QVERIFY(!refused.descriptor);
+            std::thread releaser([&] { release.set_value(); });
+            controller.reset();
+            releaser.join();
+            QCOMPARE(started.load(), 8);
+            QCOMPARE(completed.load(), 8);
+            QCOMPARE(refusedCallbacks.load(), 0);
+        }
+        _system->removeCamera(camera);
     }
 };
 

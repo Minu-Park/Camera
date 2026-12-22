@@ -505,10 +505,10 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
         # Emulator-backed cases skip when the pylon camera emulator is not installed. Each emulator
         # case opens and closes its own camera, which costs about 26 s, and several cases assert the
         # open, claim and destruction lifecycle themselves, so the cases cannot share one opened
-        # camera. The cases run as three CTest entries over disjoint slot lists, each well inside the
-        # timeout (about 160 s, 107 s and 160 s from the measured 26 s per emulator case). initTestCase and cleanupTestCase run in
-        # every entry. The union of the lists must equal every slot of the test class: the check below
-        # runs the built QtTest executable before any group so source formatting cannot hide a slot.
+        # camera. The cases run as four CTest entries over disjoint slot lists, each well inside the
+        # timeout. initTestCase and cleanupTestCase run in every entry. The union of the lists must
+        # equal every slot of the test class: the check below runs the built QtTest executable before
+        # any group so source formatting cannot hide a slot.
         set(CAMERA_PARAMETER_CONTROL_TESTS_TARGETS_AND_CONNECTIONS
             catalogFromDiscoveryMapsEveryWaitOutcome
             targetResolutionReportsDeadlineAsTimeout
@@ -543,10 +543,18 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
             newSubscriptionDuringACancelledReadStillGetsItsSnapshot
             emulatedSingleAndLiveFollowAcquisitionMode
         )
+        set(CAMERA_PARAMETER_CONTROL_TESTS_QUERIES
+            parameterQueryAdmissionAndCapability
+            parameterQueryFiltersPaginationAndNoEffects
+            parameterQueryRevisionChangeAndControl
+            parameterQueryReconnectAndStaleConnections
+            parameterQueryTeardownAndCallbackDrain
+        )
         set(_parameter_control_assigned
             ${CAMERA_PARAMETER_CONTROL_TESTS_TARGETS_AND_CONNECTIONS}
             ${CAMERA_PARAMETER_CONTROL_TESTS_PARAMETERS}
-            ${CAMERA_PARAMETER_CONTROL_TESTS_ACQUISITION_AND_CANCELLATION})
+            ${CAMERA_PARAMETER_CONTROL_TESTS_ACQUISITION_AND_CANCELLATION}
+            ${CAMERA_PARAMETER_CONTROL_TESTS_QUERIES})
         set(_parameter_control_test_environment "PYLON_CAMEMU=1;QT_QPA_PLATFORM=offscreen")
         add_test(NAME camera_parameter_control_test_inventory
             COMMAND "${CMAKE_COMMAND}"
@@ -577,6 +585,8 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
             ${CAMERA_PARAMETER_CONTROL_TESTS_PARAMETERS})
         camera_add_parameter_control_test(acquisition_and_cancellation
             ${CAMERA_PARAMETER_CONTROL_TESTS_ACQUISITION_AND_CANCELLATION})
+        camera_add_parameter_control_test(queries
+            ${CAMERA_PARAMETER_CONTROL_TESTS_QUERIES})
 
         # Device-free sampling and host-enum mapping checks for assembly evidence.
         add_executable(camera_rejection_sampling_test
