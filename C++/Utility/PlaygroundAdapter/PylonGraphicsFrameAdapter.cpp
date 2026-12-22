@@ -1,5 +1,6 @@
 #include "PylonGraphicsFrameAdapter.h"
 #include "PackedImageRows.h"
+#include "PylonFrameMetadata.h"
 
 #include "engine/detail/GraphicsWriteLayout.h"
 #include "graphics/data/GraphicsRangeFrameWriter.h"
@@ -241,6 +242,21 @@ void recordWriterFailure(
         recordWriterFailure(rejection, evidenceContext, writerSource, failure);
     }
     return image;
+}
+
+[[nodiscard]] std::optional<DeviceFrame> withCaptureMetadata(
+    std::optional<GraphicsFrame> payload,
+    const CameraCaptureFacts& capture)
+{
+    if (!payload) return std::nullopt;
+    DeviceFrame delivered;
+    delivered.payload = std::move(*payload);
+    const auto& dictionary = pylonFrameFieldDictionary();
+    delivered.frameFieldDictionary = dictionary;
+    if (!buildPylonFrameMetadata(capture, dictionary, &delivered.metadata)) {
+        delivered.metadata = {};
+    }
+    return delivered;
 }
 
 [[nodiscard]] GraphicsImagePixelFormat graphicsPixelFormat(
@@ -1411,4 +1427,38 @@ std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertImageViewFrame(
     auto result = std::move(builder).publish();
     if (!result) { if (storageError) *storageError = result.error(); return std::nullopt; }
     return std::move(result).value();
+}
+
+std::optional<DeviceFrame> PylonGraphicsFrameAdapter::convertGraphicsDeviceFrame(
+    const Pylon::CPylonDataContainer& container,
+    const CameraCaptureFacts& capture,
+    const GraphicsFrameRequest& request,
+    const PylonScene3DProfile& profile,
+    const std::uint64_t frameSequence,
+    std::optional<PylonImageRejection>* imageRejection,
+    std::optional<PylonRangeRejection>* rangeRejection,
+    GraphicsFrameContextSource* contextSource,
+    GraphicsFrameError* storageError,
+    const std::atomic<bool>* cancelled,
+    PylonFrameAnomalies* anomalies) const
+{
+    return withCaptureMetadata(
+        convertGraphicsFrame(container, request, profile, frameSequence, imageRejection,
+            rangeRejection, contextSource, storageError, cancelled, anomalies),
+        capture);
+}
+
+std::optional<DeviceFrame> PylonGraphicsFrameAdapter::convertGraphicsImageDeviceFrame(
+    const Pylon::CPylonImage& image,
+    const CameraCaptureFacts& capture,
+    GraphicsFrameContextSource& contextSource,
+    const std::uint64_t frameSequence,
+    std::optional<PylonImageRejection>* rejection,
+    GraphicsFrameError* storageError,
+    const std::atomic<bool>* cancelled) const
+{
+    return withCaptureMetadata(
+        convertGraphicsImageFrame(
+            image, contextSource, frameSequence, rejection, storageError, cancelled),
+        capture);
 }

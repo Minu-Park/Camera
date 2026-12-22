@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "PylonGraphicsFrameAdapter.h"
+#include "PylonFrameMetadata.h"
 #include "graphics/data/GraphicsRangeFrameWriter.h"
 
 #include <pylon/PylonBase.h>
@@ -1017,6 +1018,81 @@ int main()
                 assert(gNewCount.load(std::memory_order_acquire) == 0U);
             }
         }
+    }
+    // Same-grab chunk facts become checked immutable metadata paired with the matching dictionary.
+    {
+        const auto& dictionary = pylonFrameFieldDictionary();
+        assert(dictionary.same(standardDeviceFrameFieldDictionary()));
+        assert(deviceFrameFieldDictionaryValid(dictionary));
+
+        const auto absent = CameraCaptureFacts::fromChunkValues(std::nullopt, std::nullopt);
+        assert(!absent.frameId && !absent.timestampTicks);
+        const auto sentinels = CameraCaptureFacts::fromChunkValues(
+            std::int64_t{-1}, std::numeric_limits<std::int64_t>::min());
+        assert(!sentinels.frameId && !sentinels.timestampTicks);
+        const auto zero = CameraCaptureFacts::fromChunkValues(
+            std::int64_t{0}, std::int64_t{0});
+        assert(zero.frameId && *zero.frameId == 0U);
+        assert(zero.timestampTicks && *zero.timestampTicks == 0U);
+        const auto native = CameraCaptureFacts::fromChunkValues(
+            std::int64_t{281474976710655LL}, std::int64_t{9000000000LL});
+        assert(native.frameId && *native.frameId == 281474976710655ULL);
+        assert(native.timestampTicks && *native.timestampTicks == 9000000000ULL);
+
+        std::string metadataError;
+        DeviceFrameMetadata absentMetadata;
+        assert(buildPylonFrameMetadata(absent, dictionary, &absentMetadata, &metadataError));
+        assert(absentMetadata.empty());
+        DeviceFrameMetadataReader absentReader;
+        assert(DeviceFrameMetadataReader::open(absentMetadata, dictionary, &absentReader));
+        assert(absentReader.fieldCount() == 0U);
+
+        const auto maximum = CameraCaptureFacts::fromChunkValues(
+            std::numeric_limits<std::int64_t>::max(), std::numeric_limits<std::int64_t>::max());
+        DeviceFrameMetadata built;
+        assert(buildPylonFrameMetadata(maximum, dictionary, &built, &metadataError));
+        assert(!built.empty());
+        DeviceFrameMetadataReader reader;
+        assert(DeviceFrameMetadataReader::open(built, dictionary, &reader));
+        assert(reader.fieldCount() == 2U);
+        std::uint64_t value = 0U;
+        assert(reader.readUInt64(deviceFrameFieldCaptureFrameId, &value)
+            && value == static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()));
+        assert(reader.readUInt64(deviceFrameFieldCaptureTimestampTicks, &value)
+            && value == static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()));
+
+        DeviceFrameMetadata retained = built;
+        const QByteArray before = retained.serialized();
+        DeviceFrameFieldDictionary invalidDictionary;
+        assert(!buildPylonFrameMetadata(maximum, invalidDictionary, &retained, &metadataError));
+        assert(retained.serialized() == before);
+
+        TrackedContextSource metadataStorage(GraphicsFrameContext::local());
+        auto deviceFrame = adapter.convertGraphicsImageDeviceFrame(
+            source, zero, metadataStorage, 99U);
+        assert(deviceFrame && deviceFrame->payload.isValid() && deviceFrame->payload.hasImage());
+        assert(deviceFrame->frameSeq == 0U);
+        assert(deviceFrame->payload.images().front().payload.frameSequence == 99U);
+        assert(deviceFrame->frameFieldDictionary.same(dictionary));
+        DeviceFrameMetadataReader zeroReader;
+        assert(DeviceFrameMetadataReader::open(
+            deviceFrame->metadata, deviceFrame->frameFieldDictionary, &zeroReader));
+        assert(zeroReader.fieldCount() == 2U);
+        value = 1U;
+        assert(zeroReader.readUInt64(deviceFrameFieldCaptureFrameId, &value) && value == 0U);
+        value = 1U;
+        assert(zeroReader.readUInt64(deviceFrameFieldCaptureTimestampTicks, &value) && value == 0U);
+
+        auto emptyFrame = adapter.convertGraphicsImageDeviceFrame(
+            source, CameraCaptureFacts{}, metadataStorage, 100U);
+        assert(emptyFrame && emptyFrame->payload.hasImage());
+        assert(emptyFrame->metadata.empty());
+        assert(emptyFrame->frameFieldDictionary.same(dictionary));
+        assert(emptyFrame->payload.images().front().payload.frameSequence == 100U);
+        DeviceFrameMetadataReader emptyReader;
+        assert(DeviceFrameMetadataReader::open(
+            emptyFrame->metadata, emptyFrame->frameFieldDictionary, &emptyReader));
+        assert(emptyReader.fieldCount() == 0U);
     }
     return 0;
 }

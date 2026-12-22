@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -25,6 +26,21 @@ using namespace Pylon;
 using namespace std;
 
 class CameraSystem;
+/** @brief Native pylon chunk facts read from one grab result; absent when unavailable. */
+struct CameraCaptureFacts {
+    /** Native ChunkFrameID; zero is a valid identifier and negative sentinels are omitted. */
+    std::optional<std::uint64_t> frameId;
+    /** Native chunk timestamp in camera ticks; zero is valid and negative sentinels are omitted. */
+    std::optional<std::uint64_t> timestampTicks;
+
+    /**
+     * @brief Applies the signed-chunk rule without borrowing the grab result.
+     * @details A missing node or a negative sentinel omits that fact. Zero stays present.
+     */
+    [[nodiscard]] static CameraCaptureFacts fromChunkValues(
+        std::optional<std::int64_t> rawFrameId,
+        std::optional<std::int64_t> rawTimestampTicks) noexcept;
+};
 /** @brief Live producer counters for the Camera device statusbar. */
 struct CameraRuntimeDiagnostics {
     bool grabbing = false;
@@ -124,7 +140,7 @@ public:
     CameraConnectionOutcome controlConnection(bool connect, const std::string& deviceId, std::uint64_t expectedGeneration,
         CameraConnectionState* result, std::string* errorOut = nullptr);
 
-    using GrabCallback = std::function<void(const CPylonImage&, size_t frame)>;
+    using GrabCallback = std::function<void(const CPylonImage&, size_t frame, const CameraCaptureFacts& facts)>;
     /** @brief Receives the delivered frame count after one grab worker ends. */
     using GrabFinished = std::function<void(std::size_t delivered)>;
     /**
@@ -144,7 +160,7 @@ public:
      */
     void clearGrabCallbacks();
 
-    using Grab3DCallback = std::function<void(const Pylon::CPylonDataContainer&, size_t frame)>;
+    using Grab3DCallback = std::function<void(const Pylon::CPylonDataContainer&, size_t frame, const CameraCaptureFacts& facts)>;
     /**
      * @brief Registers a callback for 3D grab results.
      * @param cb Callback invoked for every successfully grabbed 3D container.

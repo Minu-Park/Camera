@@ -17,6 +17,39 @@
 
 namespace {
 
+std::optional<std::int64_t> readChunkInteger(GenApi::INodeMap& nodeMap, const char* name) noexcept
+{
+    try{
+        auto* node = nodeMap.GetNode(name);
+        if(!node || !GenApi::IsReadable(node)) return std::nullopt;
+        Pylon::CIntegerParameter parameter(nodeMap, name);
+        if(!parameter.IsValid()) return std::nullopt;
+        return parameter.GetValue();
+    }catch(...){
+        return std::nullopt;
+    }
+}
+
+CameraCaptureFacts captureFactsFromGrabResult(const CGrabResultPtr& grabResult) noexcept
+{
+    try{
+        if(!grabResult.IsValid() || !grabResult->GrabSucceeded()
+           || !grabResult->IsChunkDataAvailable()){
+            return {};
+        }
+        auto& chunkNodeMap = grabResult->GetChunkDataNodeMap();
+        const auto frameId = readChunkInteger(chunkNodeMap, "ChunkFrameID");
+        // Newer cameras expose the recommended Timestamp Value chunk; older cameras expose ChunkTimestamp.
+        auto timestampTicks = readChunkInteger(chunkNodeMap, "BslChunkTimestampValue");
+        if(!timestampTicks || *timestampTicks < 0){
+            timestampTicks = readChunkInteger(chunkNodeMap, "ChunkTimestamp");
+        }
+        return CameraCaptureFacts::fromChunkValues(frameId, timestampTicks);
+    }catch(...){
+        return {};
+    }
+}
+
 std::string fpsText(const std::uint64_t frames, const std::int64_t elapsedMs)
 {
     if(elapsedMs <= 0) return "0.0";
@@ -263,6 +296,20 @@ void applyGenDcContainerDefaults(GenApi::INodeMap& nodeMap, GenApi::INodeMap& in
     }
 }
 
+}
+
+CameraCaptureFacts CameraCaptureFacts::fromChunkValues(
+    const std::optional<std::int64_t> rawFrameId,
+    const std::optional<std::int64_t> rawTimestampTicks) noexcept
+{
+    CameraCaptureFacts facts;
+    if(rawFrameId && *rawFrameId >= 0){
+        facts.frameId = static_cast<std::uint64_t>(*rawFrameId);
+    }
+    if(rawTimestampTicks && *rawTimestampTicks >= 0){
+        facts.timestampTicks = static_cast<std::uint64_t>(*rawTimestampTicks);
+    }
+    return facts;
 }
 
 Camera::Camera(CameraSystem *parent, const int allottedNumber) : _system(parent), _allottedNumber(allottedNumber)
@@ -650,11 +697,12 @@ bool Camera::grab(const size_t frames, GrabFinished finished){
                         if(grabResult->GrabSucceeded()){
                             auto seq = _frameSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
                             _runDelivered.fetch_add(1, std::memory_order_relaxed);
+                            const auto captureFacts = captureFactsFromGrabResult(grabResult);
                             const auto callbackStarted = std::chrono::steady_clock::now();
                             if(_streamKind.load(std::memory_order_acquire) == StreamKind::MultiPart3D){
                                 try{
                                     auto container = grabResult->GetDataContainer();
-                                    dispatchCallbacks(_grab3DCallbackMutex, _grab3DCallbacks, container, seq);
+                                    dispatchCallbacks(_grab3DCallbackMutex, _grab3DCallbacks, container, seq, captureFacts);
                                 }catch(const GenericException &e){
                                     CameraSystem::syslog(std::string("[WARN] [Camera System] GetDataContainer exception: ") + e.GetDescription(), true);
                                 }catch(const std::exception &e){
@@ -665,7 +713,7 @@ bool Camera::grab(const size_t frames, GrabFinished finished){
                             }else{
                                 CPylonImage image;
                                 image.AttachGrabResultBuffer(grabResult);
-                                dispatchCallbacks(_grabCallbackMutex, _grabCallbacks, image, seq);
+                                dispatchCallbacks(_grabCallbackMutex, _grabCallbacks, image, seq, captureFacts);
                             }
 
                             const auto callbackTime = std::chrono::duration_cast<std::chrono::milliseconds>(

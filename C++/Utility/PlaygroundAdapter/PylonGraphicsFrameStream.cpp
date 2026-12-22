@@ -28,7 +28,7 @@ namespace {
 class PylonGraphicsFrameStream::Impl final
 {
 public:
-    Impl(Camera* camera, GraphicsFrameCallback callback,
+    Impl(Camera* camera, CameraDeviceFrameCallback callback,
          CameraImageRejectionCallback imageRejection,
          CameraRangeRejectionCallback rangeRejection, CameraStorageOutcomeCallback storageOutcome);
     ~Impl();
@@ -56,7 +56,7 @@ public:
 
 private:
     Camera* _camera = nullptr;
-    GraphicsFrameCallback _callback;
+    CameraDeviceFrameCallback _callback;
     CameraImageRejectionCallback _imageRejection;
     CameraRangeRejectionCallback _rangeRejection;
     PylonGraphicsFrameAdapter _adapter;
@@ -72,7 +72,7 @@ private:
 
 PylonGraphicsFrameStream::Impl::Impl(
     Camera* camera,
-    GraphicsFrameCallback callback,
+    CameraDeviceFrameCallback callback,
     CameraImageRejectionCallback imageRejection,
     CameraRangeRejectionCallback rangeRejection, CameraStorageOutcomeCallback storageOutcome)
     : _camera(camera), _callback(std::move(callback)),
@@ -86,7 +86,8 @@ PylonGraphicsFrameStream::Impl::Impl(
 
     const auto callbackToken = _callbackGate.token();
     _grabCallbackId = _camera->registerGrabCallback(
-        [this, callbackToken](const Pylon::CPylonImage& image, const std::size_t sequence) {
+        [this, callbackToken](const Pylon::CPylonImage& image, const std::size_t sequence,
+                              const CameraCaptureFacts& facts) {
             GraphicsFrameCallbackGate::Lease lease(callbackToken);
             if (!lease || _cancelled.load(std::memory_order_acquire)) return;
             try
@@ -103,8 +104,8 @@ PylonGraphicsFrameStream::Impl::Impl(
                 }
                 std::optional<PylonImageRejection> rejection;
                 GraphicsFrameError storageError = GraphicsFrameError::None;
-                auto frame = _adapter.convertGraphicsImageFrame(
-                    image, *contextSource, sequence,
+                auto frame = _adapter.convertGraphicsImageDeviceFrame(
+                    image, facts, *contextSource, sequence,
                     _imageRejection ? &rejection : nullptr,
                     &storageError, &_cancelled);
                 if (!frame)
@@ -138,7 +139,8 @@ PylonGraphicsFrameStream::Impl::Impl(
         });
 
     _grab3DCallbackId = _camera->registerGrab3DCallback(
-        [this, callbackToken](const Pylon::CPylonDataContainer& container, const std::size_t sequence) {
+        [this, callbackToken](const Pylon::CPylonDataContainer& container, const std::size_t sequence,
+                              const CameraCaptureFacts& facts) {
             GraphicsFrameCallbackGate::Lease lease(callbackToken);
             if (!lease || _cancelled.load(std::memory_order_acquire)) return;
             try
@@ -152,8 +154,8 @@ PylonGraphicsFrameStream::Impl::Impl(
                     contextSource = _contextSource;
                 }
                 GraphicsFrameError storageError = GraphicsFrameError::None;
-                auto frame = _adapter.convertGraphicsFrame(
-                    container, cameraGraphicsFrameRequest(), _camera->scene3DProfile(),
+                auto frame = _adapter.convertGraphicsDeviceFrame(
+                    container, facts, cameraGraphicsFrameRequest(), _camera->scene3DProfile(),
                     sequence, _imageRejection ? &imageRejection : nullptr,
                     _rangeRejection ? &rangeRejection : nullptr, contextSource.get(),
                     &storageError, &_cancelled, &anomalies);
@@ -162,7 +164,7 @@ PylonGraphicsFrameStream::Impl::Impl(
                     _storageOutcome(storageError);
                 // Ordered, best-effort evidence: 2D first, then the range rule.
                 // A fallback that produced an image is not an assembly rejection.
-                if (_imageRejection && imageRejection && (!frame || !frame->hasImage()))
+                if (_imageRejection && imageRejection && (!frame || !frame->payload.hasImage()))
                     _imageRejection(*imageRejection);
                 if (_rangeRejection) {
                     if (anomalies.count) {
@@ -209,7 +211,7 @@ PylonGraphicsFrameStream::Impl::~Impl()
 
 PylonGraphicsFrameStream::PylonGraphicsFrameStream(
     Camera* camera,
-    GraphicsFrameCallback callback,
+    CameraDeviceFrameCallback callback,
     CameraImageRejectionCallback imageRejection,
     CameraRangeRejectionCallback rangeRejection, CameraStorageOutcomeCallback storageOutcome)
     : _impl(std::make_unique<Impl>(camera, std::move(callback),

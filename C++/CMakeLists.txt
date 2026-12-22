@@ -358,6 +358,13 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
             "GraphicsEngine::Contracts. Add GraphicsEngine first or disable the adapter."
         )
     endif()
+    if(NOT TARGET Playground::DeviceRuntimeContract)
+        message(FATAL_ERROR
+            "[Camera] CAMERA_BUILD_PLAYGROUND_ADAPTER=ON requires "
+            "Playground::DeviceRuntimeContract. Add the installed Plugin SDK first "
+            "or disable the adapter."
+        )
+    endif()
 
     find_package(OpenMP REQUIRED COMPONENTS CXX)
 
@@ -366,6 +373,8 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
         Utility/PlaygroundAdapter/BlazeGraphicsFrameAdapter.cpp
         Utility/PlaygroundAdapter/PackedImageRows.h
         Utility/PlaygroundAdapter/PylonAssemblyRejection.h
+        Utility/PlaygroundAdapter/PylonFrameMetadata.h
+        Utility/PlaygroundAdapter/PylonFrameMetadata.cpp
         Utility/PlaygroundAdapter/PylonGraphicsFrameAdapter.h
         Utility/PlaygroundAdapter/PylonGraphicsFrameAdapter.cpp
         Utility/PlaygroundAdapter/PylonGraphicsFrameStream.h
@@ -382,6 +391,7 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
         PUBLIC
             Camera
             GraphicsEngine::Contracts
+            Playground::DeviceRuntimeContract
         PRIVATE
             OpenMP::OpenMP_CXX
     )

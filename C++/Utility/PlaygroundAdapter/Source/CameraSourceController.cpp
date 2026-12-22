@@ -134,11 +134,9 @@ void CameraSourceController::beginRejectionRun(const bool single) {
     _refusedFrames.store(0, std::memory_order_relaxed);
     _graphicsStream = std::make_unique<PylonGraphicsFrameStream>(
         _camera,
-        [this](GraphicsFrame&& payload, unsigned int sourceIndex) {
+        [this](DeviceFrame&& frame, unsigned int sourceIndex) {
             const auto consumer = std::atomic_load(&_frameConsumer);
             if (!consumer) return;
-            DeviceFrame frame;
-            frame.payload = std::move(payload);
             frame.frameSeq = _frameSeq.fetch_add(1, std::memory_order_relaxed);
             (*consumer)(std::move(frame), sourceIndex);
         },

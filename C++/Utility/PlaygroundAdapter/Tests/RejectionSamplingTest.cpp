@@ -11,6 +11,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -168,12 +169,12 @@ private slots:
         auto oldCallback = camera._grabCallbacks.begin()->second;
         auto image = Pylon::CPylonImage::Create(Pylon::PixelType_Mono8, 2U, 2U);
         source->error = GraphicsFrameError::NoReadyCredit;
-        oldCallback(image, 1U);
+        oldCallback(image, 1U, CameraCaptureFacts{});
         QCOMPARE(source->calls, 1);
         QCOMPARE(controller._droppedFrames.load(), std::uint64_t{1});
         QCOMPARE(published, 0);
         source->error = GraphicsFrameError::ClassRefused;
-        oldCallback(image, 2U);
+        oldCallback(image, 2U, CameraCaptureFacts{});
         QCOMPARE(source->calls, 2);
         QCOMPARE(controller._refusedFrames.load(), std::uint64_t{1});
         QCOMPARE(controller._droppedFrames.load(), std::uint64_t{2});
@@ -183,25 +184,104 @@ private slots:
             QCOMPARE(imageObservations.back().reason, DeviceImageRejection::StorageRefused);
         }
         // A refusal drops that frame only: the next frame tries again and is counted.
-        oldCallback(image, 3U);
+        oldCallback(image, 3U, CameraCaptureFacts{});
         QCOMPARE(source->calls, 3);
         QCOMPARE(controller._refusedFrames.load(), std::uint64_t{2});
         QCOMPARE(controller._droppedFrames.load(), std::uint64_t{3});
         QCOMPARE(published, 0);
         source->error = GraphicsFrameError::None;
-        oldCallback(image, 4U);
+        oldCallback(image, 4U, CameraCaptureFacts{});
         QCOMPARE(source->calls, 4);
         QCOMPARE(published, 1);
         controller.cancelFrameRun();
         controller.beginRejectionRun(false);
-        oldCallback(image, 5U);
+        oldCallback(image, 5U, CameraCaptureFacts{});
         QCOMPARE(source->calls, 4);
         QCOMPARE(published, 1);
         QVERIFY(!camera._grabCallbacks.empty());
         auto newCallback = camera._grabCallbacks.begin()->second;
-        newCallback(image, 6U);
+        newCallback(image, 6U, CameraCaptureFacts{});
         QCOMPARE(source->calls, 5);
         QCOMPARE(published, 2);
+    }
+
+    void deliversSameGrabChunkFactsAndPreservesFrameSeq() {
+        CameraSystem system([](Pylon::DeviceInfoList_t&) {});
+        Camera camera(&system);
+        CameraSourceController controller(&camera, nullptr, nullptr, nullptr,
+            CameraSourceController::InitialTargetsPolicy::Cached, nullptr, nullptr);
+        auto source = std::make_shared<ScriptedSource>();
+        controller.setFrameContextSource(source);
+        struct Delivered {
+            DeviceFrameMetadata metadata;
+            DeviceFrameFieldDictionary dictionary;
+            std::uint64_t frameSeq = 0;
+            std::uint64_t payloadSeq = 0;
+            unsigned sourceIndex = 1U;
+            bool valid = false;
+        };
+        std::vector<Delivered> delivered;
+        controller.setFrameConsumer([&delivered](DeviceFrame&& frame, unsigned sourceIndex) {
+            Delivered item;
+            item.metadata = std::move(frame.metadata);
+            item.dictionary = std::move(frame.frameFieldDictionary);
+            item.frameSeq = frame.frameSeq;
+            item.sourceIndex = sourceIndex;
+            item.valid = frame.payload.isValid() && frame.payload.hasImage();
+            if (frame.payload.hasImage())
+                item.payloadSeq = frame.payload.images().front().payload.frameSequence;
+            delivered.push_back(std::move(item));
+        });
+        controller.beginRejectionRun(false);
+        QVERIFY(!camera._grabCallbacks.empty());
+        const auto grab = camera._grabCallbacks.begin()->second;
+        auto image = Pylon::CPylonImage::Create(Pylon::PixelType_Mono8, 2U, 2U);
+
+        CameraCaptureFacts zeroFacts;
+        zeroFacts.frameId = 0U;
+        zeroFacts.timestampTicks = 0U;
+        grab(image, 55U, zeroFacts);
+        grab(image, 56U, CameraCaptureFacts{});
+        CameraCaptureFacts maximumFacts;
+        maximumFacts.frameId = (std::numeric_limits<std::uint64_t>::max)();
+        maximumFacts.timestampTicks = (std::numeric_limits<std::uint64_t>::max)();
+        grab(image, 57U, maximumFacts);
+
+        QCOMPARE(delivered.size(), std::size_t{3});
+        for (std::size_t index = 0; index < delivered.size(); ++index) {
+            QCOMPARE(delivered[index].sourceIndex, 0U);
+            QCOMPARE(delivered[index].frameSeq, static_cast<std::uint64_t>(index));
+            QCOMPARE(delivered[index].payloadSeq, std::uint64_t{55U + index});
+            QVERIFY(delivered[index].valid);
+            QVERIFY(delivered[index].dictionary.same(standardDeviceFrameFieldDictionary()));
+        }
+        DeviceFrameMetadataReader zeroReader;
+        QVERIFY(!delivered[0].metadata.empty());
+        QVERIFY(DeviceFrameMetadataReader::open(
+            delivered[0].metadata, delivered[0].dictionary, &zeroReader));
+        QCOMPARE(zeroReader.fieldCount(), std::size_t{2});
+        std::uint64_t value = 7U;
+        QVERIFY(zeroReader.readUInt64(deviceFrameFieldCaptureFrameId, &value));
+        QCOMPARE(value, std::uint64_t{0});
+        value = 7U;
+        QVERIFY(zeroReader.readUInt64(deviceFrameFieldCaptureTimestampTicks, &value));
+        QCOMPARE(value, std::uint64_t{0});
+
+        DeviceFrameMetadataReader emptyReader;
+        QVERIFY(delivered[1].metadata.empty());
+        QVERIFY(DeviceFrameMetadataReader::open(
+            delivered[1].metadata, delivered[1].dictionary, &emptyReader));
+        QCOMPARE(emptyReader.fieldCount(), std::size_t{0});
+
+        DeviceFrameMetadataReader maximumReader;
+        QVERIFY(DeviceFrameMetadataReader::open(
+            delivered[2].metadata, delivered[2].dictionary, &maximumReader));
+        value = 0U;
+        QVERIFY(maximumReader.readUInt64(deviceFrameFieldCaptureFrameId, &value));
+        QCOMPARE(value, (std::numeric_limits<std::uint64_t>::max)());
+        value = 0U;
+        QVERIFY(maximumReader.readUInt64(deviceFrameFieldCaptureTimestampTicks, &value));
+        QCOMPARE(value, (std::numeric_limits<std::uint64_t>::max)());
     }
 
     void frameConsumerClearRetainsEnteredInvocation() {
@@ -227,7 +307,7 @@ private slots:
         QVERIFY(!camera._grabCallbacks.empty());
         const auto grab = camera._grabCallbacks.begin()->second;
         auto image = Pylon::CPylonImage::Create(Pylon::PixelType_Mono8, 2U, 2U);
-        grab(image, 1U);
+        grab(image, 1U, CameraCaptureFacts{});
         QCOMPARE(probe.oldCalls.load(), 1);
         QVERIFY2(probe.aliveAfterReentrantClear.load(),
             "A reentrant clear destroyed the entered consumer's captures before it returned.");
@@ -235,12 +315,12 @@ private slots:
         QCOMPARE(probe.oldLifetimeEnds.load(), 1);
 
         // The cleared slot delivers nothing until a replacement is installed.
-        grab(image, 2U);
+        grab(image, 2U, CameraCaptureFacts{});
         QCOMPARE(probe.oldCalls.load(), 1);
         controller.setFrameConsumer([&probe](DeviceFrame&&, unsigned sourceIndex) {
             probe.newConsumer(sourceIndex);
         });
-        grab(image, 3U);
+        grab(image, 3U, CameraCaptureFacts{});
         QCOMPARE(probe.oldCalls.load(), 1);
         QCOMPARE(probe.newCalls.load(), 1);
         QCOMPARE(probe.lastSourceIndex.load(), 0U);
@@ -250,14 +330,14 @@ private slots:
         controller.beginRejectionRun(false);
         QVERIFY(!camera._grabCallbacks.empty());
         const auto currentGrab = camera._grabCallbacks.begin()->second;
-        grab(image, 4U);
+        grab(image, 4U, CameraCaptureFacts{});
         QCOMPARE(probe.newCalls.load(), 1);
-        currentGrab(image, 5U);
+        currentGrab(image, 5U, CameraCaptureFacts{});
         QCOMPARE(probe.newCalls.load(), 2);
 
         // Normal stop cancellation ends delivery without destroying the consumer early.
         controller.stop();
-        currentGrab(image, 6U);
+        currentGrab(image, 6U, CameraCaptureFacts{});
         QCOMPARE(probe.newCalls.load(), 2);
         QVERIFY(!controller.isGrabbing());
     }
@@ -284,7 +364,7 @@ private slots:
         const auto grab = camera._grabCallbacks.begin()->second;
         std::thread inFlight([grab] {
             auto image = Pylon::CPylonImage::Create(Pylon::PixelType_Mono8, 2U, 2U);
-            grab(image, 1U);
+            grab(image, 1U, CameraCaptureFacts{});
         });
         const bool entered = probe.waitEntered(std::chrono::milliseconds(5000));
         std::atomic<bool> setterDone{false};
@@ -306,7 +386,7 @@ private slots:
             aliveBeforeRelease = !probe.oldSentinel.expired();
             if (setterReturned) {
                 auto image = Pylon::CPylonImage::Create(Pylon::PixelType_Mono8, 2U, 2U);
-                grab(image, 2U);
+                grab(image, 2U, CameraCaptureFacts{});
                 replacedDuringOverlap = probe.newCalls.load() == 1
                     && probe.oldCalls.load() == 1
                     && probe.lastSourceIndex.load() == 0U
@@ -330,7 +410,7 @@ private slots:
         QCOMPARE(probe.oldLifetimeEnds.load(), 1);
 
         auto image = Pylon::CPylonImage::Create(Pylon::PixelType_Mono8, 2U, 2U);
-        grab(image, 3U);
+        grab(image, 3U, CameraCaptureFacts{});
         QCOMPARE(probe.newCalls.load(), 2);
         QCOMPARE(probe.oldCalls.load(), 1);
     }

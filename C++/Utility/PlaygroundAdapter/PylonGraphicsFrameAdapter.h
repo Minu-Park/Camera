@@ -4,6 +4,7 @@
 #include "Camera.h"
 #include "PylonAssemblyRejection.h"
 #include "PylonScene3DProfile.h"
+#include "DeviceRuntime/Contract/DeviceFrame.h"
 #include "engine/GraphicsFrame.h"
 #include "engine/GraphicsFrameContext.h"
 #include "engine/GraphicsImageWriter.h"
@@ -49,6 +50,20 @@ public:
         const std::atomic<bool>* cancelled = nullptr,
         PylonFrameAnomalies* anomalies = nullptr) const;
 
+    /** Pairs one multipart capture with checked immutable metadata and its matching dictionary. */
+    [[nodiscard]] std::optional<DeviceFrame> convertGraphicsDeviceFrame(
+        const Pylon::CPylonDataContainer& container,
+        const CameraCaptureFacts& capture,
+        const GraphicsFrameRequest& request,
+        const PylonScene3DProfile& profile,
+        std::uint64_t frameSequence = 0U,
+        std::optional<PylonImageRejection>* imageRejection = nullptr,
+        std::optional<PylonRangeRejection>* rangeRejection = nullptr,
+        GraphicsFrameContextSource* contextSource = nullptr,
+        GraphicsFrameError* storageError = nullptr,
+        const std::atomic<bool>* cancelled = nullptr,
+        PylonFrameAnomalies* anomalies = nullptr) const;
+
     /** Fits non-owning Stereo part views into one GE frame while their SDK container is retained; every anomaly is reported. */
     [[nodiscard]] std::optional<GraphicsFrame> convertStereoParts(
         const CameraStereoParts& parts, const GraphicsFrameRequest& request,
@@ -75,6 +90,16 @@ public:
     /** Plans and converts one owned 2D pylon image through a whole-frame context transaction. */
     [[nodiscard]] std::optional<GraphicsFrame> convertGraphicsImageFrame(
         const Pylon::CPylonImage& image,
+        GraphicsFrameContextSource& contextSource,
+        std::uint64_t frameSequence = 0U,
+        std::optional<PylonImageRejection>* rejection = nullptr,
+        GraphicsFrameError* storageError = nullptr,
+        const std::atomic<bool>* cancelled = nullptr) const;
+
+    /** Pairs one 2D pylon image with checked immutable metadata and its matching dictionary. */
+    [[nodiscard]] std::optional<DeviceFrame> convertGraphicsImageDeviceFrame(
+        const Pylon::CPylonImage& image,
+        const CameraCaptureFacts& capture,
         GraphicsFrameContextSource& contextSource,
         std::uint64_t frameSequence = 0U,
         std::optional<PylonImageRejection>* rejection = nullptr,
