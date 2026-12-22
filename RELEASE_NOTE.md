@@ -2,6 +2,8 @@
 
 - Implement optional read-only `IDeviceParameterQuery/1.0` on the Camera controller: exact live connection and case-sensitive `remote` scope/name filters over native GenApi observations, bounded 128-descriptor pages that copy only the returned page from the existing observation cache, read-only failures, coherent inventory revisions covering observed leaf changes and reconnect with fail-closed uint64 exhaustion, continuation binding that rejects stale or end-of-inventory offsets, and no public-inventory fallback or selector/acquisition side effects.
 
+- Stabilize the pylon emulator fixture before strict Camera parameter-query pagination and no-change assertions: one read-only observation absorbs the emulator's first-read GenDC Boolean error, while inventory and query still cover every node.
+
 - Publish same-grab native pylon chunk identity and timestamp ticks on the Playground `DeviceFrame` as checked immutable metadata with the matching standard revision-1 dictionary. Missing chunks and negative sentinels are omitted, valid zero values are kept, and chunks are never enabled or camera settings changed; the existing package `frameSeq` and SDK grab sequence are unchanged.
 
 - Deliver the frame payload and producer sequence through DeviceFrame in the device adapter. Retain an active frame callback until it returns when the consumer is cleared or replaced.

@@ -2436,6 +2436,16 @@ private slots:
         CameraSourceController controller(camera);
         auto* query = qobject_cast<IDeviceParameterQuery*>(&controller); QVERIFY(query);
         QVERIFY(camera->open(emulator));
+        // The pylon emulator can return uninitialized register bytes on the first GenDC Boolean
+        // read after open, so that observation reports an SDK error and later reads return false.
+        // Take one read-only observation before the no-change baseline; inventory and queries
+        // still cover every node, including GenDC, with strict descriptor identity.
+        {
+            std::vector<DeviceParameterDescriptor> warmup;
+            const auto warmed = controller.parameters(&warmup);
+            QVERIFY2(warmed.error == Error::None, warmed.message.c_str());
+            QVERIFY(!warmup.empty());
+        }
         std::vector<DeviceParameterDescriptor> inventory;
         const auto listed = controller.parameters(&inventory);
         QVERIFY2(listed.error == Error::None, listed.message.c_str());
