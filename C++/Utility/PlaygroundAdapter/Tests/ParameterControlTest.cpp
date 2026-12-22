@@ -15,6 +15,7 @@
 #include <functional>
 #include <future>
 #include <chrono>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -1269,7 +1270,7 @@ private slots:
         camera->close();
     }
     void removedCameraReleasesItsClaimBeforeAnotherTarget() {
-        qputenv("PYLON_CAMEMU", "1");
+        qputenv("PYLON_CAMEMU", "2");
         auto& system = *_system;
         auto* camera = system.addCamera(); QVERIFY(camera);
         TestClaims claims;
@@ -2500,6 +2501,25 @@ private slots:
         QCOMPARE(fresh.page.parameters.size(), deviceParameterQueryPageLimit);
         QVERIFY(fresh.page.continuation.has_value());
         QCOMPARE(fresh.page.continuation->nextOffset, std::uint64_t{128});
+        // A continuation must name an existing next record, not the exact end of the inventory.
+        const auto atEnd = runQuery(controller, allFilter,
+            DeviceParameterQueryContinuation{allFilter, fresh.page.revision,
+                static_cast<std::uint64_t>(inventory.size())});
+        QVERIFY(atEnd.completed);
+        QCOMPARE(atEnd.admission.error, Error::None);
+        QCOMPARE(atEnd.page.result.error, Error::Conflict);
+        QCOMPARE(atEnd.page.result.effect, Effect::None);
+        QVERIFY(!atEnd.page.result.descriptor);
+        QCOMPARE(atEnd.page.connectionId, connectionId);
+        QVERIFY(atEnd.page.parameters.empty());
+        QVERIFY(!atEnd.page.continuation);
+        const auto beyondEnd = runQuery(controller, allFilter,
+            DeviceParameterQueryContinuation{allFilter, fresh.page.revision,
+                static_cast<std::uint64_t>(inventory.size() + 1)});
+        QVERIFY(beyondEnd.completed);
+        QCOMPARE(beyondEnd.page.result.error, Error::Conflict);
+        QVERIFY(beyondEnd.page.parameters.empty());
+        QVERIFY(!beyondEnd.page.continuation);
 
         const auto width = std::find_if(inventory.cbegin(), inventory.cend(),
             [](const auto& descriptor) { return descriptor.target.name == "Width"; });
@@ -2513,6 +2533,17 @@ private slots:
         QCOMPARE(named.page.parameters.size(), std::size_t{1});
         QVERIFY(sameDescriptor(named.page.parameters.front(), *width));
         QVERIFY(!named.page.continuation);
+        auto mutated = runQuery(controller, {connectionId, "remote", "Width"});
+        QVERIFY(mutated.completed);
+        QCOMPARE(mutated.page.parameters.size(), std::size_t{1});
+        mutated.page.parameters.front().displayName = "mutated";
+        mutated.page.parameters.front().target.name = "mutated";
+        mutated.page.parameters.front().target.selectors.push_back({"Selector", std::int64_t{7}});
+        const auto again = runQuery(controller, {connectionId, "remote", "Width"});
+        QVERIFY(again.completed);
+        QCOMPARE(again.page.result.error, Error::None);
+        QCOMPARE(again.page.parameters.size(), std::size_t{1});
+        QVERIFY(sameDescriptor(again.page.parameters.front(), *width));
 
         const auto selector = std::find_if(inventory.cbegin(), inventory.cend(),
             [](const auto& descriptor) { return !descriptor.target.selectors.empty(); });
@@ -2666,6 +2697,46 @@ private slots:
             auto* node = map.GetNode("Width");
             if (node) node->ImposeAccessMode(width->writable ? GenApi::RW : GenApi::RO);
         }));
+        const auto restored = runQuery(controller, {connectionId, "remote", "Width"});
+        QVERIFY(restored.completed);
+        QCOMPARE(restored.page.result.error, Error::None);
+        QCOMPARE(restored.page.parameters.size(), std::size_t{1});
+        QVERIFY(restored.page.parameters.front().available);
+
+        // Inventory revision exhaustion must fail closed instead of wrapping and reusing revisions.
+        controller._inventoryRevision = std::numeric_limits<std::uint64_t>::max();
+        bool exhaustedChange = false;
+        QVERIFY(camera->accessFeatures([&](GenApi::INodeMap& map, std::uint64_t) {
+            auto* node = map.GetNode("Width");
+            if (!node) return;
+            node->ImposeAccessMode(GenApi::NA);
+            exhaustedChange = node->GetAccessMode() == GenApi::NA;
+        }));
+        QVERIFY(exhaustedChange);
+        const auto exhausted = runQuery(controller, {connectionId, "remote", "Width"});
+        QVERIFY(exhausted.completed);
+        QCOMPARE(exhausted.admission.error, Error::None);
+        QCOMPARE(exhausted.page.result.error, Error::BackendFailure);
+        QCOMPARE(exhausted.page.result.effect, Effect::None);
+        QVERIFY(!exhausted.page.result.descriptor);
+        QCOMPARE(exhausted.page.connectionId, connectionId);
+        QVERIFY(exhausted.page.parameters.empty());
+        QVERIFY(!exhausted.page.continuation);
+        QCOMPARE(controller._inventoryRevision, std::numeric_limits<std::uint64_t>::max());
+        QVERIFY(controller._inventoryRevisionExhausted);
+        const auto afterExhaustion = runQuery(controller, allFilter);
+        QVERIFY(afterExhaustion.completed);
+        QCOMPARE(afterExhaustion.page.result.error, Error::BackendFailure);
+        QVERIFY(afterExhaustion.page.parameters.empty());
+        QVERIFY(!afterExhaustion.page.continuation);
+        const auto unchangedExact = runQuery(controller, {connectionId, "remote", changedName});
+        QVERIFY(unchangedExact.completed);
+        QCOMPARE(unchangedExact.page.result.error, Error::BackendFailure);
+        QVERIFY(unchangedExact.page.parameters.empty());
+        QVERIFY(!unchangedExact.page.continuation);
+        std::vector<DeviceParameterDescriptor> afterExhaustionInventory;
+        QCOMPARE(controller.parameters(&afterExhaustionInventory).error, Error::BackendFailure);
+        QVERIFY(afterExhaustionInventory.empty());
         QVERIFY(!controller.isGrabbing());
         camera->close();
     }

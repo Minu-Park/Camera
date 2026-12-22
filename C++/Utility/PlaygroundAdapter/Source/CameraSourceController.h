@@ -270,6 +270,9 @@ private:
         const DeviceParameterTarget& target, DeviceParameterResult& refusal) const;
     /** @brief Assigns observed revisions while holding the owning camera/node-map locks. */
     DeviceParameterDescriptor observeParameter(GenApi::INode* node, std::uint64_t generation);
+    /** @brief Updates the shared observation cache and returns its stable entry for one query. */
+    const DeviceParameterDescriptor& observeParameterReference(GenApi::INode* node,
+        std::uint64_t generation);
     /** @brief Starts a new connection observation and advances the coherent inventory revision. */
     void beginObservationGeneration(std::uint64_t generation);
     /** @brief Advances the nonzero coherent revision under the feature observation lock. */
@@ -283,6 +286,7 @@ private:
     std::string _parameterInstance;
     std::uint64_t _parameterRevision = 0;
     std::uint64_t _inventoryRevision = 0;
+    bool _inventoryRevisionExhausted = false;
     std::uint64_t _observedConnectionGeneration = 0;
     std::map<std::string, DeviceParameterDescriptor> _parameterObservations;
     /** @brief Serializes change observation with API feature work and connection changes. */

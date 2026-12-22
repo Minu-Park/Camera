@@ -228,21 +228,32 @@ bool notifyFeatures(Camera* camera) noexcept {
 }
 
 std::uint64_t CameraSourceController::advanceInventoryRevision() {
-    if (_inventoryRevision == std::numeric_limits<std::uint64_t>::max())
-        _inventoryRevision = 1;
-    else
-        ++_inventoryRevision;
-    return _inventoryRevision;
+    if (_inventoryRevision == std::numeric_limits<std::uint64_t>::max()) {
+        _inventoryRevisionExhausted = true;
+        throw std::runtime_error("Parameter inventory revision exhausted.");
+    }
+    return ++_inventoryRevision;
 }
 
 void CameraSourceController::beginObservationGeneration(std::uint64_t generation) {
     if (_observedConnectionGeneration == generation) return;
+    if (_inventoryRevision == std::numeric_limits<std::uint64_t>::max()) {
+        _inventoryRevisionExhausted = true;
+        throw std::runtime_error("Parameter inventory revision exhausted.");
+    }
     _parameterObservations.clear();
     _observedConnectionGeneration = generation;
     advanceInventoryRevision();
 }
 
 DeviceParameterDescriptor CameraSourceController::observeParameter(GenApi::INode* node, std::uint64_t generation) {
+    return observeParameterReference(node, generation);
+}
+
+const DeviceParameterDescriptor& CameraSourceController::observeParameterReference(GenApi::INode* node,
+    std::uint64_t generation) {
+    if (_inventoryRevisionExhausted)
+        throw std::runtime_error("Parameter inventory revision exhausted.");
     beginObservationGeneration(generation);
     DeviceParameterDescriptor state;
     state.target = {_parameterInstance + ":" + std::to_string(generation), "remote", node->GetName().c_str(), {}};
@@ -314,16 +325,26 @@ DeviceParameterDescriptor CameraSourceController::observeParameter(GenApi::INode
         }
     }
     const auto previous = _parameterObservations.find(state.target.name);
-    if (previous != _parameterObservations.end() && sameObservation(previous->second, state))
+    if (previous != _parameterObservations.end() && sameObservation(previous->second, state)) {
         state.revision = previous->second.revision;
-    else {
-        if (_parameterRevision == std::numeric_limits<std::uint64_t>::max())
-            throw std::runtime_error("Parameter revision exhausted.");
-        state.revision = ++_parameterRevision;
-        advanceInventoryRevision();
+        previous->second = std::move(state);
+        return previous->second;
     }
-    _parameterObservations[state.target.name] = state;
-    return state;
+    if (_parameterRevision == std::numeric_limits<std::uint64_t>::max())
+        throw std::runtime_error("Parameter revision exhausted.");
+    if (_inventoryRevision == std::numeric_limits<std::uint64_t>::max()) {
+        _inventoryRevisionExhausted = true;
+        throw std::runtime_error("Parameter inventory revision exhausted.");
+    }
+    state.revision = ++_parameterRevision;
+    advanceInventoryRevision();
+    if (previous != _parameterObservations.end()) {
+        previous->second = std::move(state);
+        return previous->second;
+    }
+    auto key = state.target.name;
+    auto inserted = _parameterObservations.emplace(std::move(key), std::move(state));
+    return inserted.first->second;
 }
 
 DeviceParameterResult CameraSourceController::parameters(std::vector<DeviceParameterDescriptor>* output) {
@@ -351,7 +372,7 @@ DeviceParameterQueryPage CameraSourceController::queryParameterPage(
     const DeviceParameterQueryFilter& filter,
     const std::optional<DeviceParameterQueryContinuation>& continuation) {
     bool staleConnection = false;
-    std::vector<DeviceParameterDescriptor> observed;
+    std::vector<const DeviceParameterDescriptor*> observed;
     bool busy = false;
     bool accessed = false;
     try {
@@ -371,10 +392,14 @@ DeviceParameterQueryPage CameraSourceController::queryParameterPage(
                 const bool exact = node && std::string(node->GetName().c_str()) == filter.name
                     && supported(node);
                 if (exact) {
-                    observed.push_back(observeParameter(node, generation));
+                    observed.push_back(&observeParameterReference(node, generation));
                 } else {
                     const auto found = _parameterObservations.find(filter.name);
                     if (found != _parameterObservations.end()) {
+                        if (_inventoryRevision == std::numeric_limits<std::uint64_t>::max()) {
+                            _inventoryRevisionExhausted = true;
+                            throw std::runtime_error("Parameter inventory revision exhausted.");
+                        }
                         _parameterObservations.erase(found);
                         advanceInventoryRevision();
                     }
@@ -383,18 +408,22 @@ DeviceParameterQueryPage CameraSourceController::queryParameterPage(
             }
             GenApi::NodeList_t nodes;
             map.GetNodes(nodes);
-            std::set<std::string> seen;
+            std::set<const DeviceParameterDescriptor*> seen;
             for (auto* node : nodes) {
                 if (!supported(node)) continue;
-                auto descriptor = observeParameter(node, generation);
-                seen.insert(descriptor.target.name);
-                observed.push_back(std::move(descriptor));
+                const auto& descriptor = observeParameterReference(node, generation);
+                observed.push_back(&descriptor);
+                seen.insert(&descriptor);
             }
             bool removed = false;
             for (auto it = _parameterObservations.begin(); it != _parameterObservations.end();) {
-                if (seen.count(it->first)) {
+                if (seen.count(&it->second)) {
                     ++it;
                     continue;
+                }
+                if (!removed && _inventoryRevision == std::numeric_limits<std::uint64_t>::max()) {
+                    _inventoryRevisionExhausted = true;
+                    throw std::runtime_error("Parameter inventory revision exhausted.");
                 }
                 it = _parameterObservations.erase(it);
                 removed = true;
@@ -407,23 +436,17 @@ DeviceParameterQueryPage CameraSourceController::queryParameterPage(
                 busy ? "Camera feature/lifecycle work is busy." : "Camera is disconnected.");
         if (staleConnection)
             return failedQueryPage(filter, DeviceParameterError::Conflict, "Camera connection changed.");
-        if (_inventoryRevision == 0)
+        if (_inventoryRevisionExhausted || _inventoryRevision == 0)
             return failedQueryPage(filter, DeviceParameterError::BackendFailure,
-                "The camera inventory revision is unavailable.");
+                _inventoryRevisionExhausted ? "The camera inventory revision is exhausted."
+                                            : "The camera inventory revision is unavailable.");
         if (continuation && continuation->revision != _inventoryRevision)
             return failedQueryPage(filter, DeviceParameterError::Conflict,
                 "The query continuation revision is stale.");
         std::sort(observed.begin(), observed.end(),
-            [](const auto& a, const auto& b) { return a.target.name < b.target.name; });
-        std::vector<DeviceParameterDescriptor> matches;
-        matches.reserve(observed.size());
-        for (const auto& descriptor : observed) {
-            if (!filter.scope.empty() && descriptor.target.scope != filter.scope) continue;
-            if (!filter.name.empty() && descriptor.target.name != filter.name) continue;
-            matches.push_back(descriptor);
-        }
+            [](const auto* a, const auto* b) { return a->target.name < b->target.name; });
         const auto offset = continuation ? continuation->nextOffset : std::uint64_t(0);
-        if (offset > static_cast<std::uint64_t>(matches.size()))
+        if (continuation && offset >= static_cast<std::uint64_t>(observed.size()))
             return failedQueryPage(filter, DeviceParameterError::Conflict,
                 "The query continuation offset is outside the inventory.");
         DeviceParameterQueryPage page;
@@ -431,12 +454,12 @@ DeviceParameterQueryPage CameraSourceController::queryParameterPage(
         page.revision = _inventoryRevision;
         page.offset = offset;
         const auto start = static_cast<std::size_t>(offset);
-        const auto finish = std::min(matches.size(),
-            start + std::min(deviceParameterQueryPageLimit, matches.size() - start));
+        const auto finish = std::min(observed.size(),
+            start + std::min(deviceParameterQueryPageLimit, observed.size() - start));
         for (auto index = start; index < finish; ++index)
-            page.parameters.push_back(std::move(matches[index]));
+            page.parameters.push_back(*observed[index]);
         const auto nextOffset = offset + static_cast<std::uint64_t>(page.parameters.size());
-        if (nextOffset < static_cast<std::uint64_t>(matches.size())) {
+        if (nextOffset < static_cast<std::uint64_t>(observed.size())) {
             DeviceParameterQueryContinuation next;
             next.filter = filter;
             next.revision = page.revision;
