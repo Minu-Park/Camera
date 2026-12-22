@@ -2646,19 +2646,24 @@ private slots:
         QCOMPARE(written.effect, Effect::Applied);
         QVERIFY(written.descriptor && written.descriptor->value);
 
-        const auto stale = runQuery(controller, allFilter, *first.page.continuation);
-        QVERIFY(stale.completed);
-        QCOMPARE(stale.page.result.error, Error::Conflict);
-        QCOMPARE(stale.page.result.effect, Effect::None);
-        QVERIFY(!stale.page.result.descriptor);
-        QCOMPARE(stale.page.connectionId, connectionId);
-        QVERIFY(stale.page.parameters.empty());
-        QVERIFY(!stale.page.continuation);
+        // A write changes only the written descriptor's revision, so the page
+        // continuation stays valid and the next page follows without a gap.
+        const auto continued = runQuery(controller, allFilter, *first.page.continuation);
+        QVERIFY(continued.completed);
+        QCOMPARE(continued.page.result.error, Error::None);
+        QCOMPARE(continued.page.result.effect, Effect::None);
+        QVERIFY(!continued.page.result.descriptor);
+        QCOMPARE(continued.page.connectionId, connectionId);
+        QCOMPARE(continued.page.revision, initialInventoryRevision);
+        QCOMPARE(continued.page.offset, std::uint64_t{128});
+        QVERIFY(!continued.page.parameters.empty());
+        if (continued.page.continuation)
+            QCOMPARE(continued.page.continuation->revision, initialInventoryRevision);
 
         const auto fresh = runQuery(controller, allFilter);
         QVERIFY(fresh.completed);
         QCOMPARE(fresh.page.result.error, Error::None);
-        QVERIFY(fresh.page.revision > initialInventoryRevision);
+        QCOMPARE(fresh.page.revision, initialInventoryRevision);
         QVERIFY(fresh.page.continuation.has_value());
 
         const auto after = runQuery(controller, {connectionId, "remote", changedName});
@@ -2683,6 +2688,8 @@ private slots:
         QCOMPARE(beforeAvailability.page.parameters.size(), std::size_t{1});
         QVERIFY(beforeAvailability.page.parameters.front().available);
         const auto availabilityRevision = beforeAvailability.page.revision;
+        const auto availabilityDescriptorRevision =
+            beforeAvailability.page.parameters.front().revision;
         bool imposed = false;
         QVERIFY(camera->accessFeatures([&](GenApi::INodeMap& map, std::uint64_t) {
             auto* node = map.GetNode("Width");
@@ -2696,13 +2703,18 @@ private slots:
         QCOMPARE(unavailable.page.result.error, Error::None);
         QCOMPARE(unavailable.page.parameters.size(), std::size_t{1});
         QVERIFY(!unavailable.page.parameters.front().available);
-        QVERIFY(unavailable.page.revision > availabilityRevision);
-        const auto staleFull = runQuery(controller, allFilter,
-            DeviceParameterQueryContinuation{allFilter, fresh.page.revision, 128});
-        QVERIFY(staleFull.completed);
-        QCOMPARE(staleFull.page.result.error, Error::Conflict);
-        QVERIFY(staleFull.page.parameters.empty());
-        QVERIFY(!staleFull.page.continuation);
+        // Availability is a descriptor field, not a target identity change: only the
+        // Width descriptor revision advances and the continuation stays valid.
+        QCOMPARE(unavailable.page.revision, availabilityRevision);
+        QVERIFY(unavailable.page.parameters.front().revision > availabilityDescriptorRevision);
+        const DeviceParameterQueryContinuation fullContinuation{allFilter, fresh.page.revision, 128};
+        const auto continuedFull = runQuery(controller, allFilter, fullContinuation);
+        QVERIFY(continuedFull.completed);
+        QCOMPARE(continuedFull.page.result.error, Error::None);
+        QCOMPARE(continuedFull.page.revision, fresh.page.revision);
+        QCOMPARE(continuedFull.page.offset, std::uint64_t{128});
+        QVERIFY(!continuedFull.page.parameters.empty());
+        QVERIFY(deviceParameterQueryPageValid(allFilter, fullContinuation, continuedFull.page));
         QVERIFY(camera->accessFeatures([&](GenApi::INodeMap& map, std::uint64_t) {
             auto* node = map.GetNode("Width");
             if (node) node->ImposeAccessMode(width->writable ? GenApi::RW : GenApi::RO);
@@ -2712,6 +2724,33 @@ private slots:
         QCOMPARE(restored.page.result.error, Error::None);
         QCOMPARE(restored.page.parameters.size(), std::size_t{1});
         QVERIFY(restored.page.parameters.front().available);
+
+        // A selector change is an exact-target change: it advances the coherent
+        // inventory revision and refuses the earlier continuation. Seed the cached
+        // observation with a different selector context, as a backend selector
+        // change between pages would leave it.
+        const auto selectorFirst = runQuery(controller, allFilter);
+        QVERIFY(selectorFirst.completed);
+        QCOMPARE(selectorFirst.page.result.error, Error::None);
+        QVERIFY(selectorFirst.page.continuation.has_value());
+        const auto selected = std::find_if(inventory.cbegin(), inventory.cend(),
+            [](const auto& descriptor) { return !descriptor.target.selectors.empty(); });
+        QVERIFY2(selected != inventory.cend(), "No descriptor carried selector context.");
+        const auto cachedSelected = controller._parameterObservations.find(selected->target.name);
+        QVERIFY(cachedSelected != controller._parameterObservations.end());
+        QVERIFY(!cachedSelected->second.target.selectors.empty());
+        cachedSelected->second.target.selectors.push_back({"TestChangedSelector", std::int64_t{1}});
+        const auto staleSelectors = runQuery(controller, allFilter, *selectorFirst.page.continuation);
+        QVERIFY(staleSelectors.completed);
+        QCOMPARE(staleSelectors.page.result.error, Error::Conflict);
+        QCOMPARE(staleSelectors.page.result.effect, Effect::None);
+        QVERIFY(staleSelectors.page.parameters.empty());
+        QVERIFY(!staleSelectors.page.continuation);
+        const auto selectorFresh = runQuery(controller, allFilter);
+        QVERIFY(selectorFresh.completed);
+        QCOMPARE(selectorFresh.page.result.error, Error::None);
+        QVERIFY(selectorFresh.page.revision > selectorFirst.page.revision);
+        QVERIFY(selectorFresh.page.continuation.has_value());
 
         // Inventory revision exhaustion must fail closed instead of wrapping and reusing revisions.
         controller._inventoryRevision = std::numeric_limits<std::uint64_t>::max();

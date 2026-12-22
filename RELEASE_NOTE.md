@@ -1,6 +1,6 @@
 ## Unreleased
 
-- Implement optional read-only `IDeviceParameterQuery/1.0` on the Camera controller: exact live connection and case-sensitive `remote` scope/name filters over native GenApi observations, bounded 128-descriptor pages that copy only the returned page from the existing observation cache, read-only failures, coherent inventory revisions covering observed leaf changes and reconnect with fail-closed uint64 exhaustion, continuation binding that rejects stale or end-of-inventory offsets, and no public-inventory fallback or selector/acquisition side effects.
+- Implement optional read-only `IDeviceParameterQuery/1.0` on the Camera controller: exact live connection and case-sensitive `remote` scope/name filters over native GenApi observations, bounded 128-descriptor pages that copy only the returned page from the existing observation cache, read-only failures, coherent inventory revisions covering exact-target changes and reconnect (descriptor-only changes advance only the leaf revision) with fail-closed uint64 exhaustion, continuation binding that rejects stale or end-of-inventory offsets, and no public-inventory fallback or selector/acquisition side effects.
 
 - Stabilize the pylon emulator fixture before strict Camera parameter-query pagination and no-change assertions: one read-only observation absorbs the emulator's first-read GenDC Boolean error, while inventory and query still cover every node.
 

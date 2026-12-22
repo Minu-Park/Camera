@@ -336,8 +336,14 @@ const DeviceParameterDescriptor& CameraSourceController::observeParameterReferen
         _inventoryRevisionExhausted = true;
         throw std::runtime_error("Parameter inventory revision exhausted.");
     }
+    // Only the exact target identity joins the coherent inventory revision; a value or
+    // other descriptor change advances just this descriptor's own revision.
+    const bool targetChanged = previous == _parameterObservations.end()
+        || previous->second.target.connectionId != state.target.connectionId
+        || previous->second.target.scope != state.target.scope
+        || previous->second.target.selectors != state.target.selectors;
     state.revision = ++_parameterRevision;
-    advanceInventoryRevision();
+    if (targetChanged) advanceInventoryRevision();
     if (previous != _parameterObservations.end()) {
         previous->second = std::move(state);
         return previous->second;
