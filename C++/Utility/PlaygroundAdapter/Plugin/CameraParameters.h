@@ -2,52 +2,39 @@
 
 /**
  * @file CameraParameters.h
- * @brief Maps GenApi remote-node features to neutral parameter descriptions.
+ * @brief Maps GenApi remote-node features to Plugin SDK parameter declarations.
  *
  * The functions observe nodes only; callers run them under the owning camera
  * feature locks (Camera::accessFeatures). No node pointer may be retained
  * after the locked call returns, so descriptions copy every fact they need.
  */
 
+#include <Playground/DevicePlugin.h>
+
 #include <GenApi/GenApi.h>
 
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
-#include <limits>
 #include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
-#include <variant>
 #include <vector>
 
 namespace CameraParameters {
 
-using Value = std::variant<std::int64_t, double, bool, std::string>;
+using playground::Parameter;
+using playground::ParameterValue;
+using playground::ParameterEditor;
+using playground::ParameterLevel;
+using playground::ParameterType;
 
-enum class Kind { Integer, Real, Boolean, Text, Choice, Command };
-
-/** @brief Editor presentation derived from the GenApi value representation. */
-enum class Editor { Automatic, Slider, Text };
-
-/** @brief One described remote feature, copied out of the node map. */
-struct Description
+/** @brief One described remote feature: its SDK declaration and whether it is a command. */
+struct DescribedParameter
 {
-    Kind kind = Kind::Text;
-    std::string name;
-    std::string displayName;
-    std::string description;
-    std::string unit;
-    /** Category display path from the root, bounded like the parameter contract. */
-    std::vector<std::string> group;
-    /** "Basic", "Advanced", "Expert" or "Hidden". */
-    std::string level = "Basic";
-    Editor editor = Editor::Automatic;
-    /** Names of the features that select this one, sorted and unique. */
-    std::vector<std::string> selectors;
-    /** Whether a category ancestor is the shared transport-layer category. */
-    bool shared = false;
+    Parameter parameter;
+    bool command = false;
 };
 
 [[nodiscard]] inline bool supported(GenApi::INode* node) noexcept
@@ -102,10 +89,9 @@ inline std::string boundedText(const GenICam::gcstring& value)
     return text;
 }
 
-/** @brief Walks the category ancestry once and reports the tree and shared-scope marker. */
-inline Description describeCategory(GenApi::INode* node)
+/** @brief Walks the category ancestry once; reports the group and every category name seen. */
+inline void fillGroup(GenApi::INode* node, Parameter& parameter)
 {
-    Description description;
     GenApi::INode* current = node;
     std::set<GenApi::INode*> visited;
     std::vector<std::string> reversed;
@@ -122,7 +108,7 @@ inline Description describeCategory(GenApi::INode* node)
         if (!category || !visited.insert(category).second) break;
         const std::string name = category->GetName().c_str();
         if (name == "Root") break;
-        if (name == "TransportLayerControl") description.shared = true;
+        if (name == "TransportLayerControl") parameter.shared = true;
         auto segment = boundedText(category->GetDisplayName());
         if (segment.empty()) segment = boundedText(category->GetName());
         if (!segment.empty()) reversed.push_back(std::move(segment));
@@ -130,32 +116,31 @@ inline Description describeCategory(GenApi::INode* node)
     }
     std::reverse(reversed.begin(), reversed.end());
     if (reversed.size() > categoryDepthLimit) reversed.resize(categoryDepthLimit);
-    description.group = std::move(reversed);
-    return description;
+    parameter.group = std::move(reversed);
 }
 
-[[nodiscard]] inline Editor editorOf(GenApi::INode* node, Kind kind)
+[[nodiscard]] inline ParameterEditor editorOf(GenApi::INode* node, const ParameterType type)
 {
-    if (kind == Kind::Text) return Editor::Text;
-    if (kind == Kind::Integer) {
+    if (type == ParameterType::Text) return ParameterEditor::Text;
+    if (type == ParameterType::Integer) {
         switch (GenApi::CIntegerPtr(node)->GetRepresentation()) {
-        case GenApi::Logarithmic: return Editor::Slider;
+        case GenApi::Logarithmic: return ParameterEditor::Slider;
         case GenApi::HexNumber:
         case GenApi::IPV4Address:
-        case GenApi::MACAddress: return Editor::Text;
-        default: return Editor::Automatic;
+        case GenApi::MACAddress: return ParameterEditor::Text;
+        default: return ParameterEditor::Automatic;
         }
     }
-    if (kind == Kind::Real) {
+    if (type == ParameterType::Real) {
         switch (GenApi::CFloatPtr(node)->GetRepresentation()) {
-        case GenApi::Logarithmic: return Editor::Slider;
+        case GenApi::Logarithmic: return ParameterEditor::Slider;
         case GenApi::HexNumber:
         case GenApi::IPV4Address:
-        case GenApi::MACAddress: return Editor::Text;
-        default: return Editor::Automatic;
+        case GenApi::MACAddress: return ParameterEditor::Text;
+        default: return ParameterEditor::Automatic;
         }
     }
-    return Editor::Automatic;
+    return ParameterEditor::Automatic;
 }
 
 /** @brief Collects the direct selecting feature names of one node. */
@@ -177,67 +162,68 @@ inline std::vector<std::string> selectingFeatures(GenApi::INode* node)
 } // namespace detail
 
 /** @brief Describes one supported node, or nothing for an unsupported principal type. */
-[[nodiscard]] inline std::optional<Description> describe(GenApi::INode* node)
+[[nodiscard]] inline std::optional<DescribedParameter> describe(GenApi::INode* node)
 {
-    Kind kind;
+    DescribedParameter described;
+    Parameter& parameter = described.parameter;
     switch (node->GetPrincipalInterfaceType()) {
-    case GenApi::intfIInteger: kind = Kind::Integer; break;
-    case GenApi::intfIFloat: kind = Kind::Real; break;
-    case GenApi::intfIBoolean: kind = Kind::Boolean; break;
-    case GenApi::intfIString: kind = Kind::Text; break;
-    case GenApi::intfIEnumeration: kind = Kind::Choice; break;
-    case GenApi::intfICommand: kind = Kind::Command; break;
+    case GenApi::intfIInteger: parameter.type = ParameterType::Integer; break;
+    case GenApi::intfIFloat: parameter.type = ParameterType::Real; break;
+    case GenApi::intfIBoolean: parameter.type = ParameterType::Boolean; break;
+    case GenApi::intfIString: parameter.type = ParameterType::Text; break;
+    case GenApi::intfIEnumeration: parameter.type = ParameterType::Choice; break;
+    case GenApi::intfICommand: described.command = true; break;
     default: return std::nullopt;
     }
-    Description description = detail::describeCategory(node);
-    description.kind = kind;
-    description.name = node->GetName().c_str();
-    description.displayName = node->GetDisplayName().c_str();
-    description.description = node->GetDescription().c_str();
-    if (kind == Kind::Integer || kind == Kind::Real) {
+    detail::fillGroup(node, parameter);
+    parameter.name = node->GetName().c_str();
+    parameter.displayName = node->GetDisplayName().c_str();
+    parameter.description = node->GetDescription().c_str();
+    if (parameter.type == ParameterType::Integer || parameter.type == ParameterType::Real) {
         try {
-            description.unit = kind == Kind::Integer
+            parameter.unit = parameter.type == ParameterType::Integer
                 ? GenApi::CIntegerPtr(node)->GetUnit().c_str()
                 : GenApi::CFloatPtr(node)->GetUnit().c_str();
         } catch (...) {
-            description.unit.clear();
+            parameter.unit.clear();
         }
     }
     switch (node->GetVisibility()) {
-    case GenApi::Expert: description.level = "Advanced"; break;
-    case GenApi::Guru: description.level = "Expert"; break;
-    case GenApi::Invisible: description.level = "Hidden"; break;
-    default: description.level = "Basic"; break;
+    case GenApi::Expert: parameter.level = ParameterLevel::Advanced; break;
+    case GenApi::Guru: parameter.level = ParameterLevel::Expert; break;
+    case GenApi::Invisible: parameter.level = ParameterLevel::Hidden; break;
+    default: parameter.level = ParameterLevel::Basic; break;
     }
-    if (!userFacing(node)) description.level = "Hidden";
-    description.editor = detail::editorOf(node, kind);
-    description.selectors = detail::selectingFeatures(node);
-    return description;
+    if (!userFacing(node)) parameter.level = ParameterLevel::Hidden;
+    parameter.editor = detail::editorOf(node, parameter.type);
+    parameter.selectors = detail::selectingFeatures(node);
+    return described;
 }
 
 /** @brief Reads the current value of a readable node; throws on a non-finite real. */
-[[nodiscard]] inline std::optional<Value> readValue(GenApi::INode* node)
+[[nodiscard]] inline std::optional<ParameterValue> readValue(GenApi::INode* node)
 {
     if (!GenApi::IsReadable(node)) return std::nullopt;
     switch (node->GetPrincipalInterfaceType()) {
-    case GenApi::intfIInteger: return std::int64_t(GenApi::CIntegerPtr(node)->GetValue());
+    case GenApi::intfIInteger: return ParameterValue(std::int64_t(GenApi::CIntegerPtr(node)->GetValue()));
     case GenApi::intfIFloat: {
         const auto value = GenApi::CFloatPtr(node)->GetValue();
         if (!std::isfinite(value)) throw std::runtime_error("The SDK returned a non-finite parameter value.");
-        return value;
+        return ParameterValue(value);
     }
-    case GenApi::intfIBoolean: return GenApi::CBooleanPtr(node)->GetValue();
+    case GenApi::intfIBoolean: return ParameterValue(GenApi::CBooleanPtr(node)->GetValue());
     case GenApi::intfIString: {
         const auto value = GenApi::CStringPtr(node)->GetValue();
-        return std::string(value.c_str(), value.length());
+        return ParameterValue(std::string(value.c_str(), value.length()));
     }
-    case GenApi::intfIEnumeration: return std::string(GenApi::CEnumerationPtr(node)->ToString().c_str());
+    case GenApi::intfIEnumeration:
+        return ParameterValue(std::string(GenApi::CEnumerationPtr(node)->ToString().c_str()));
     default: return std::nullopt;
     }
 }
 
 /** @brief Writes one value to a node of the matching principal type. Throws on a type mismatch. */
-inline void writeValue(GenApi::INode* node, const Value& value)
+inline void writeValue(GenApi::INode* node, const ParameterValue& value)
 {
     switch (node->GetPrincipalInterfaceType()) {
     case GenApi::intfIInteger: GenApi::CIntegerPtr(node)->SetValue(std::get<std::int64_t>(value)); break;

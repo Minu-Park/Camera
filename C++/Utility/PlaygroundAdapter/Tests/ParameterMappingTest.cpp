@@ -52,8 +52,8 @@ int main()
     bool sawShared = false;
     bool sawHidden = false;
     std::string writableName;
-    CameraParameters::Value writableOriginal;
-    CameraParameters::Value writableChanged;
+    playground::ParameterValue writableOriginal;
+    playground::ParameterValue writableChanged;
     bool haveWritable = false;
 
     const bool accessed = camera.accessFeatures([&](GenApi::INodeMap& map, std::uint64_t) {
@@ -65,26 +65,30 @@ int main()
             if (!CameraParameters::supported(node)) continue;
             const auto description = CameraParameters::describe(node);
             assert(description.has_value());
-            assert(!description->name.empty());
-            assert(description->group.size() <= CameraParameters::detail::categoryDepthLimit);
-            for (const auto& segment : description->group) {
+            assert(!description->parameter.name.empty());
+            assert(description->parameter.group.size() <= CameraParameters::detail::categoryDepthLimit);
+            for (const auto& segment : description->parameter.group) {
                 assert(!segment.empty());
                 assert(segment.size() <= CameraParameters::detail::categorySegmentLimit);
             }
-            assert(description->level == "Basic" || description->level == "Advanced"
-                || description->level == "Expert" || description->level == "Hidden");
-            if (description->level == "Hidden") sawHidden = true;
-            if (description->editor == CameraParameters::Editor::Text) sawTextEditor = true;
-            if (description->shared) sawShared = true;
-            for (const auto& selector : description->selectors) {
+            using playground::ParameterEditor;
+            using playground::ParameterLevel;
+            assert(description->parameter.level == ParameterLevel::Basic
+                || description->parameter.level == ParameterLevel::Advanced
+                || description->parameter.level == ParameterLevel::Expert
+                || description->parameter.level == ParameterLevel::Hidden);
+            if (description->parameter.level == ParameterLevel::Hidden) sawHidden = true;
+            if (description->parameter.editor == ParameterEditor::Text) sawTextEditor = true;
+            if (description->parameter.shared) sawShared = true;
+            for (const auto& selector : description->parameter.selectors) {
                 assert(names.count(selector) > 0);
                 sawSelector = true;
             }
             ++described;
 
-            if (haveWritable || !isSafeWriteName(description->name)) continue;
+            if (haveWritable || !isSafeWriteName(description->parameter.name)) continue;
             if (!GenApi::IsAvailable(node) || !GenApi::IsWritable(node) || !GenApi::IsReadable(node)) continue;
-            if (!description->selectors.empty()) continue;
+            if (!description->parameter.selectors.empty()) continue;
             try {
                 auto value = CameraParameters::readValue(node);
                 if (!value) continue;
@@ -92,14 +96,14 @@ int main()
                     auto number = GenApi::CIntegerPtr(node);
                     const auto step = number->GetInc();
                     if (step <= 0 || *integer > number->GetMax() - step) continue;
-                    writableName = description->name;
+                    writableName = description->parameter.name;
                     writableOriginal = *value;
                     writableChanged = *integer + step;
                     haveWritable = true;
                 } else if (const auto* real = std::get_if<double>(&*value)) {
                     auto number = GenApi::CFloatPtr(node);
                     if (!(*real < number->GetMax())) continue;
-                    writableName = description->name;
+                    writableName = description->parameter.name;
                     writableOriginal = *value;
                     writableChanged = number->GetMax();
                     haveWritable = true;

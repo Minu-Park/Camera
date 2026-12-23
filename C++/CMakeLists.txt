@@ -431,24 +431,38 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
             COMMAND camera_discovery_diagnostics_test
         )
 
-        add_executable(camera_parameter_mapping_test
-            Utility/PlaygroundAdapter/Tests/ParameterMappingTest.cpp
-        )
-        target_include_directories(camera_parameter_mapping_test PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Plugin"
-        )
-        target_link_libraries(camera_parameter_mapping_test
-            PRIVATE
-                Camera
-        )
-        add_test(
-            NAME camera_parameter_mapping_test
-            COMMAND camera_parameter_mapping_test
-        )
-        set_tests_properties(camera_parameter_mapping_test PROPERTIES
-            ENVIRONMENT "PYLON_CAMEMU=2;QT_QPA_PLATFORM=offscreen"
-            TIMEOUT 120
-        )
+        # The mapping test includes the Plugin SDK header; it needs the installed SDK.
+        set(camera_parameter_mapping_available OFF)
+        if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
+            set(camera_parameter_mapping_available ON)
+        else()
+            find_package(PlaygroundPluginSDK CONFIG QUIET)
+            if(COMMAND playground_add_device_plugin)
+                playground_device_plugin_sdk()
+                set(camera_parameter_mapping_available ON)
+            endif()
+        endif()
+        if(camera_parameter_mapping_available)
+            add_executable(camera_parameter_mapping_test
+                Utility/PlaygroundAdapter/Tests/ParameterMappingTest.cpp
+            )
+            target_include_directories(camera_parameter_mapping_test PRIVATE
+                "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Plugin"
+            )
+            target_link_libraries(camera_parameter_mapping_test
+                PRIVATE
+                    Camera
+                    Playground::DevicePluginSDK
+            )
+            add_test(
+                NAME camera_parameter_mapping_test
+                COMMAND camera_parameter_mapping_test
+            )
+            set_tests_properties(camera_parameter_mapping_test PROPERTIES
+                ENVIRONMENT "PYLON_CAMEMU=2;QT_QPA_PLATFORM=offscreen"
+                TIMEOUT 120
+            )
+        endif()
     endif()
 endif()
 
