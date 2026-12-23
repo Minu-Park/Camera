@@ -372,14 +372,27 @@ private:
             capabilities.singleAvailable ? std::string() : capabilities.singleReason);
     }
 
+    /** @brief Reports a frame that could not be filled. Refused memory is a dropped frame, not a failed one. */
+    void reportLost(GraphicsFrameBuilder& builder, const std::string& reason)
+    {
+        if (_cancelled.load(std::memory_order_acquire)) return;
+        const auto frame = builder.publish();
+        if (frame || frame.error() == GraphicsFrameError::InvalidInput)
+            frameFailed("Camera frame could not be assembled: " + reason + ".");
+        else
+            deliver(frame);
+    }
+
     void logImageRejection(const PylonImageRejection& evidence)
     {
+        if (evidence.reason == PylonImageRejection::Reason::StorageRefused) return; // deliver() reports it.
         log(LogLevel::Warning,
             "Camera image frame anomaly: " + std::string(imageReasonText(evidence.reason)) + ".");
     }
 
     void logRangeRejection(const PylonRangeRejection& evidence)
     {
+        if (evidence.reason == PylonRangeRejection::Reason::StorageRefused) return; // deliver() reports it.
         log(LogLevel::Warning,
             "Camera range frame anomaly: " + std::string(rangeReasonText(evidence.reason)) + ".");
     }
@@ -394,9 +407,7 @@ private:
                 image, builder, facts, sequence, &rejection, &_cancelled);
             if (rejection) logImageRejection(*rejection);
             if (!added) {
-                if (!_cancelled.load(std::memory_order_acquire))
-                    frameFailed("Camera frame could not be assembled: "
-                        + std::string(rejection ? imageReasonText(rejection->reason) : "no image was produced") + ".");
+                reportLost(builder, rejection ? imageReasonText(rejection->reason) : "no image was produced");
                 return;
             }
             deliver(builder.publish());
@@ -435,13 +446,10 @@ private:
                 logRangeRejection(*rangeRejection);
             }
             if (!added) {
-                if (!_cancelled.load(std::memory_order_acquire)) {
-                    const PylonRangeRejection* evidence =
-                        anomalies.count > 0 ? &anomalies.entries[0]
-                        : rangeRejection ? &*rangeRejection : nullptr;
-                    frameFailed("Camera frame could not be assembled: "
-                        + std::string(evidence ? rangeReasonText(evidence->reason) : "no range or image was produced") + ".");
-                }
+                const PylonRangeRejection* evidence =
+                    anomalies.count > 0 ? &anomalies.entries[0]
+                    : rangeRejection ? &*rangeRejection : nullptr;
+                reportLost(builder, evidence ? rangeReasonText(evidence->reason) : "no range or image was produced");
                 return;
             }
             deliver(builder.publish());
