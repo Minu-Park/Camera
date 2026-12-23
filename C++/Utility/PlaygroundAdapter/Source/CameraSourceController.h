@@ -250,8 +250,8 @@ private:
     void reportImageRejection(const PylonImageRejection& evidence);
     /** @brief Maps and samples one observed range assembly failure on the producer thread. */
     void reportRangeRejection(const PylonRangeRejection& evidence);
-    /** @brief Selects Single-always or Live first-and-every-100th sampling. */
-    void beginRejectionRun(bool single);
+    /** @brief Selects rejection sampling and optionally records delivery for this Single run. */
+    void beginRejectionRun(bool single, std::shared_ptr<std::atomic_bool> delivered = {});
     void cancelFrameRun() noexcept;
     /** @brief Matches the parameter target connection id, so one id addresses both capabilities. */
     std::string connectionIdFor(const CameraConnectionState& state) const;

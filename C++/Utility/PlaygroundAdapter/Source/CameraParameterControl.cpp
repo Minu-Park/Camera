@@ -1535,7 +1535,7 @@ struct SingleGrabWait {
     std::mutex mutex;
     std::condition_variable condition;
     bool finished = false;
-    std::size_t delivered = 0;
+    std::atomic_bool delivered{false};
 };
 }
 
@@ -1545,12 +1545,13 @@ DeviceConnectionResult CameraSourceController::requestSingle(std::string connect
         if (!state.connected) return {DeviceConnectionError::Disconnected, "The camera is disconnected."};
         if (connectionIdFor(state) != connectionId) return {DeviceConnectionError::Conflict, "The connection changed; observe it again."};
         if (_isGrabbing.load()) return {DeviceConnectionError::Busy, "Stop Live before a single grab."};
-        beginRejectionRun(true);
         auto wait = std::make_shared<SingleGrabWait>();
+        // The frame consumer and SDK completion share this run's receipt.
+        // A successful pylon grab can still be refused by frame storage.
+        beginRejectionRun(true, std::shared_ptr<std::atomic_bool>{wait, &wait->delivered});
         const auto started = _camera->startAcquisition(CameraAcquisitionAction::Single,
-            [wait](const std::size_t delivered) {
+            [wait](std::size_t) {
                 std::lock_guard<std::mutex> lock(wait->mutex);
-                wait->delivered = delivered;
                 wait->finished = true;
                 wait->condition.notify_all();
             });
@@ -1568,7 +1569,7 @@ DeviceConnectionResult CameraSourceController::requestSingle(std::string connect
                 "Single acquisition did not finish within 30 s; accepted effects may have occurred.",
                 DeviceConnectionEffect::Applied, copiedConnectionState(_camera->connectionState())};
         }
-        if (wait->delivered == 0) {
+        if (!wait->delivered.load(std::memory_order_acquire)) {
             lock.unlock();
             _camera->stop();
             return {DeviceConnectionError::BackendFailure,

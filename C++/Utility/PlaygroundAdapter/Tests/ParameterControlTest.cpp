@@ -2209,7 +2209,7 @@ private slots:
     }
     void emulatedSingleAndLiveFollowAcquisitionMode() {
         qputenv("PYLON_CAMEMU", "1");
-        auto& system = *_system;
+        CameraSystem system(enumerateEmulators);
         std::string emulator;
         for (const auto& name : system.getCameraList()) {
             if (std::string(system.getCameraInfo(name).GetDeviceClass().c_str()) == "BaslerCamEmu") {
@@ -2219,8 +2219,21 @@ private slots:
         if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
         auto* camera = system.addCamera(); QVERIFY(camera);
         {
+        struct FrameStorage final : GraphicsFrameContextSource {
+            std::atomic_bool refused{false};
+            std::atomic<unsigned> requests{0};
+
+            GraphicsResult<GraphicsFrameContext> beginFrame(std::size_t) noexcept override {
+                ++requests;
+                if (refused.load()) return GraphicsFrameError::ClassRefused;
+                return GraphicsFrameContext::local();
+            }
+        };
+        auto storage = std::make_shared<FrameStorage>();
+        std::atomic<int> frames{0}, consumerCalls{0};
+        std::atomic_bool consumerThrows{false};
         CameraSourceController controller(camera);
-        controller.setFrameContextSource(std::make_shared<GraphicsLocalFrameContextSource>());
+        controller.setFrameContextSource(storage);
         auto* connection = qobject_cast<IDeviceConnectionControl*>(&controller); QVERIFY(connection);
         const auto run = [](auto& future) {
             const bool ready = future.wait_for(std::chrono::seconds(30)) == std::future_status::ready;
@@ -2257,8 +2270,11 @@ private slots:
         const auto capabilities = connection->connectionCapabilities();
         QVERIFY2(capabilities.single.available, capabilities.single.reason.c_str());
 
-        std::atomic<int> frames{0};
-        controller.setFrameConsumer([&frames](DeviceFrame&&, unsigned) { frames.fetch_add(1); });
+        controller.setFrameConsumer([&](DeviceFrame&&, unsigned) {
+            ++consumerCalls;
+            if (consumerThrows.load()) throw std::runtime_error("Test frame consumer failure.");
+            ++frames;
+        });
         const auto waitFrames = [&](const int minimum) {
             QElapsedTimer timer; timer.start();
             while (frames.load() < minimum && timer.elapsed() < 30000)
@@ -2289,6 +2305,40 @@ private slots:
         std::string mode, modeError;
         QVERIFY2(readMode(&mode, &modeError), modeError.c_str());
         QCOMPARE(mode, std::string("SingleFrame"));
+
+        // An SDK grab is not a delivered Single frame if the host refuses its storage.
+        const unsigned requests = storage->requests.load();
+        storage->refused = true;
+        const auto dropped = invoke([&](auto done) { return connection->requestSingle(connectionId, done); });
+        QCOMPARE(storage->requests.load(), requests + 1U);
+        QCOMPARE(camera->runtimeDiagnostics().delivered, std::uint64_t{1});
+        QCOMPARE(frames.load(), 1);
+        QCOMPARE(dropped.error, DeviceConnectionError::BackendFailure);
+        QCOMPARE(dropped.effect, DeviceConnectionEffect::Applied);
+        QCOMPARE(dropped.message, std::string("Camera frame storage class was refused."));
+        QVERIFY(dropped.state && dropped.state->connected && !dropped.state->live);
+        QCOMPARE(dropped.state->connectionId, connectionId);
+
+        storage->refused = false;
+        single = invoke([&](auto done) { return connection->requestSingle(connectionId, done); });
+        QVERIFY2(single.error == DeviceConnectionError::None, single.message.c_str());
+        QCOMPARE(frames.load(), 2);
+
+        // Entering a consumer is not confirmation that the hand-off completed.
+        const int beforeThrow = consumerCalls.load();
+        consumerThrows = true;
+        const auto unconfirmed = invoke([&](auto done) { return connection->requestSingle(connectionId, done); });
+        QCOMPARE(consumerCalls.load(), beforeThrow + 1);
+        QCOMPARE(frames.load(), 2);
+        QCOMPARE(unconfirmed.error, DeviceConnectionError::BackendFailure);
+        QCOMPARE(unconfirmed.effect, DeviceConnectionEffect::Applied);
+        QCOMPARE(unconfirmed.message, std::string("Single acquisition delivered no frame."));
+        QVERIFY(unconfirmed.state && unconfirmed.state->connected && !unconfirmed.state->live);
+        QCOMPARE(unconfirmed.state->connectionId, connectionId);
+        consumerThrows = false;
+        single = invoke([&](auto done) { return connection->requestSingle(connectionId, done); });
+        QVERIFY2(single.error == DeviceConnectionError::None, single.message.c_str());
+        QCOMPARE(frames.load(), 3);
 
         frames.store(0);
         auto live = invoke([&](auto done) { return connection->requestLiveStart(connectionId, done); });
