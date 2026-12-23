@@ -460,6 +460,7 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
             )
             set_tests_properties(camera_parameter_mapping_test PROPERTIES
                 ENVIRONMENT "PYLON_CAMEMU=2;QT_QPA_PLATFORM=offscreen"
+                SKIP_RETURN_CODE 77
                 TIMEOUT 120
             )
         endif()

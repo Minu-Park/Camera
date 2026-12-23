@@ -15,6 +15,9 @@
 
 namespace {
 
+/// CTest reports this result as skipped (SKIP_RETURN_CODE), never as passed.
+constexpr int kSkipped = 77;
+
 [[nodiscard]] bool isSafeWriteName(const std::string& name)
 {
     static const std::set<std::string> allowed{
@@ -36,14 +39,14 @@ int main()
     Pylon::CTlFactory::GetInstance().EnumerateDevices(devices, filter);
     if (devices.empty()) {
         std::printf("Camera parameter mapping test skipped: no pylon camera emulator found.\n");
-        return 0;
+        return kSkipped;
     }
 
     Camera camera(&system);
     std::string error;
     if (!camera.open(devices.front(), &error)) {
-        std::printf("Camera parameter mapping test skipped: emulator did not open (%s).\n", error.c_str());
-        return 0;
+        std::fprintf(stderr, "The pylon camera emulator did not open: %s\n", error.c_str());
+        return 1;
     }
 
     std::size_t described = 0;
