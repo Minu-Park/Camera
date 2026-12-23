@@ -1103,7 +1103,6 @@ void Camera::clearNodeUpdatedCallbacks()
     clearCallbacks(_nodeCallbackMutex, _nodeCallbacks);
 }
 
-
 void Camera::OnAttached(CInstantCamera &camera){
     auto from = "[Info " + to_string(_allottedNumber)  +"] " + safeCameraName(camera, getConnectedCameraName());
     CameraSystem::syslog(from + " attached.");
