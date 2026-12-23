@@ -2230,6 +2230,8 @@ private slots:
             }
         };
         auto storage = std::make_shared<FrameStorage>();
+        std::atomic<int> frames{0}, consumerCalls{0};
+        std::atomic_bool consumerThrows{false};
         CameraSourceController controller(camera);
         controller.setFrameContextSource(storage);
         auto* connection = qobject_cast<IDeviceConnectionControl*>(&controller); QVERIFY(connection);
@@ -2268,8 +2270,11 @@ private slots:
         const auto capabilities = connection->connectionCapabilities();
         QVERIFY2(capabilities.single.available, capabilities.single.reason.c_str());
 
-        std::atomic<int> frames{0};
-        controller.setFrameConsumer([&frames](DeviceFrame&&, unsigned) { frames.fetch_add(1); });
+        controller.setFrameConsumer([&](DeviceFrame&&, unsigned) {
+            ++consumerCalls;
+            if (consumerThrows.load()) throw std::runtime_error("Test frame consumer failure.");
+            ++frames;
+        });
         const auto waitFrames = [&](const int minimum) {
             QElapsedTimer timer; timer.start();
             while (frames.load() < minimum && timer.elapsed() < 30000)
@@ -2318,6 +2323,22 @@ private slots:
         single = invoke([&](auto done) { return connection->requestSingle(connectionId, done); });
         QVERIFY2(single.error == DeviceConnectionError::None, single.message.c_str());
         QCOMPARE(frames.load(), 2);
+
+        // Entering a consumer is not confirmation that the hand-off completed.
+        const int beforeThrow = consumerCalls.load();
+        consumerThrows = true;
+        const auto unconfirmed = invoke([&](auto done) { return connection->requestSingle(connectionId, done); });
+        QCOMPARE(consumerCalls.load(), beforeThrow + 1);
+        QCOMPARE(frames.load(), 2);
+        QCOMPARE(unconfirmed.error, DeviceConnectionError::BackendFailure);
+        QCOMPARE(unconfirmed.effect, DeviceConnectionEffect::Applied);
+        QCOMPARE(unconfirmed.message, std::string("Single acquisition delivered no frame."));
+        QVERIFY(unconfirmed.state && unconfirmed.state->connected && !unconfirmed.state->live);
+        QCOMPARE(unconfirmed.state->connectionId, connectionId);
+        consumerThrows = false;
+        single = invoke([&](auto done) { return connection->requestSingle(connectionId, done); });
+        QVERIFY2(single.error == DeviceConnectionError::None, single.message.c_str());
+        QCOMPARE(frames.load(), 3);
 
         frames.store(0);
         auto live = invoke([&](auto done) { return connection->requestLiveStart(connectionId, done); });

@@ -88,8 +88,11 @@ Grab callbacks run on an acquisition thread. Do not update GUI objects directly 
 The Playground Single action reports success only after the Camera adapter delivers
 the resulting `DeviceFrame` to its frame consumer. A successful pylon grab alone
 is not a delivery: if frame storage cannot be obtained, the action reports a
-failed capture and the exact connection can be used again. Adapter delivery
-does not attest later host presentation.
+failed capture and the exact connection can be used again. The frame consumer
+must return normally for the hand-off to count. If it throws and the grab
+finishes before the Single deadline, the action reports `BackendFailure` with
+an applied acquisition effect, not success or a pre-effect refusal. Adapter
+delivery does not attest later host presentation.
 
 Long-running acquisition logs a sampled worker-progress record every ten seconds and warns when a frame callback takes at least 500 ms. These diagnostics distinguish SDK receive activity from consumer/presentation backpressure without changing ordered frame delivery.
 
