@@ -270,6 +270,61 @@ static void verifyBayer8FrameDelivery(const PylonGraphicsFrameAdapter& adapter)
     }
 }
 
+static void verifyWordAlignedBayerFrameDelivery(const PylonGraphicsFrameAdapter& adapter)
+{
+    constexpr unsigned width = 6U, height = 4U, rowBytes = 2U * width;
+    using Format = GraphicsImagePixelFormat;
+    using Cfa = GraphicsImageCfaPattern;
+    const struct { Pylon::EPixelType pylon; Format format; Cfa cfa; unsigned bits; } cases[] = {
+        {Pylon::PixelType_BayerGR10, Format::BayerGR10, Cfa::GR, 10U},
+        {Pylon::PixelType_BayerRG10, Format::BayerRG10, Cfa::RG, 10U},
+        {Pylon::PixelType_BayerGB10, Format::BayerGB10, Cfa::GB, 10U},
+        {Pylon::PixelType_BayerBG10, Format::BayerBG10, Cfa::BG, 10U},
+        {Pylon::PixelType_BayerGR12, Format::BayerGR12, Cfa::GR, 12U},
+        {Pylon::PixelType_BayerRG12, Format::BayerRG12, Cfa::RG, 12U},
+        {Pylon::PixelType_BayerGB12, Format::BayerGB12, Cfa::GB, 12U},
+        {Pylon::PixelType_BayerBG12, Format::BayerBG12, Cfa::BG, 12U},
+    };
+    for (const auto& test : cases) {
+        auto image = Pylon::CPylonImage::Create(test.pylon, width, height, 4U);
+        std::size_t stride = 0U;
+        assert(image.GetStride(stride) && stride == rowBytes + 4U);
+        auto* bytes = static_cast<std::uint8_t*>(image.GetBuffer());
+        std::memset(bytes, 0xee, image.GetImageSize());
+        const auto wordAt = [&](unsigned x, unsigned y) {
+            return static_cast<std::uint16_t>((1U << test.bits) - 1U - 83U * y - 41U * x);
+        };
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < width; ++x) {
+                const auto word = wordAt(x, y);
+                std::memcpy(bytes + y * stride + 2U * x, &word, sizeof(word));
+            }
+
+        TrackedContextSource storage(GraphicsFrameContext::local());
+        std::optional<PylonImageRejection> diagnostic;
+        GraphicsFrameError error = GraphicsFrameError::None;
+        const auto delivered = adapter.convertGraphicsImageDeviceFrame(
+            image, {}, storage, 102U, &diagnostic, &error);
+        assert(delivered && delivered->payload.hasImage() && error == GraphicsFrameError::None);
+        const auto& out = delivered->payload.images().front().payload;
+        assert(out.pixelFormat == test.format && !diagnostic);
+        assert(graphicsImagePixelFormatInfo(out.pixelFormat).cfa == test.cfa);
+        assert(graphicsImagePixelFormatInfo(out.pixelFormat).componentBits == test.bits);
+        assert(out.bitAlignment == GraphicsImageBitAlignment::LeastSignificant);
+        assert(out.sourceFormat == static_cast<int>(test.pylon) && out.frameSequence == 102U);
+        assert(out.width == width && out.height == height && out.stride == rowBytes && out.bitsPerPixel == 16);
+        assert(storage.calls == 1U && storage.requestedBytes == rowBytes * height);
+        assert(out.pixels.size() == rowBytes * height && out.data() != bytes);
+        std::memset(bytes, 0, image.GetImageSize());
+        for (unsigned y = 0; y < height; ++y)
+            for (unsigned x = 0; x < width; ++x) {
+                std::uint16_t word = 0U;
+                std::memcpy(&word, out.data() + y * rowBytes + 2U * x, sizeof(word));
+                assert(word == wordAt(x, y));
+            }
+    }
+}
+
 // Exercise the published companion image, not the independently decoded range channels.
 static void verifyCompanionRows(const PylonGraphicsFrameAdapter& pylon)
 {
@@ -349,6 +404,7 @@ int main()
 
     PylonGraphicsFrameAdapter adapter;
     verifyBayer8FrameDelivery(adapter);
+    verifyWordAlignedBayerFrameDelivery(adapter);
     verifyCompanionRows(adapter);
     GraphicsFrameBuilder imageBuilder;
     const GraphicsImage image = adapter.convertGraphicsImage(source, imageBuilder, 42U);

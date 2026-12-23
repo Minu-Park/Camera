@@ -1366,6 +1366,7 @@ std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertImageViewFrame(
         imageWidth = part.bytes; imageHeight = 1U;
     }
     auto format = degenerate ? GraphicsImagePixelFormat::Mono8 : graphicsPixelFormat(part.pixelType);
+    bool wordAlignedBayer = false;
     if (format == GraphicsImagePixelFormat::Unknown) {
         // A 2D Bayer image carries one raw sample per pixel, not monochrome.
         // Pass its CFA through without invoking the pylon color converter.
@@ -1374,6 +1375,14 @@ std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertImageViewFrame(
         case Pylon::PixelType_BayerRG8: format = GraphicsImagePixelFormat::BayerRG8; break;
         case Pylon::PixelType_BayerGB8: format = GraphicsImagePixelFormat::BayerGB8; break;
         case Pylon::PixelType_BayerBG8: format = GraphicsImagePixelFormat::BayerBG8; break;
+        case Pylon::PixelType_BayerGR10: format = GraphicsImagePixelFormat::BayerGR10; wordAlignedBayer = true; break;
+        case Pylon::PixelType_BayerRG10: format = GraphicsImagePixelFormat::BayerRG10; wordAlignedBayer = true; break;
+        case Pylon::PixelType_BayerGB10: format = GraphicsImagePixelFormat::BayerGB10; wordAlignedBayer = true; break;
+        case Pylon::PixelType_BayerBG10: format = GraphicsImagePixelFormat::BayerBG10; wordAlignedBayer = true; break;
+        case Pylon::PixelType_BayerGR12: format = GraphicsImagePixelFormat::BayerGR12; wordAlignedBayer = true; break;
+        case Pylon::PixelType_BayerRG12: format = GraphicsImagePixelFormat::BayerRG12; wordAlignedBayer = true; break;
+        case Pylon::PixelType_BayerGB12: format = GraphicsImagePixelFormat::BayerGB12; wordAlignedBayer = true; break;
+        case Pylon::PixelType_BayerBG12: format = GraphicsImagePixelFormat::BayerBG12; wordAlignedBayer = true; break;
         default: {
             std::uint32_t bits = 0U;
             try { bits = Pylon::BitPerPixel(part.pixelType); } catch (const Pylon::GenericException&) {}
@@ -1388,7 +1397,9 @@ std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertImageViewFrame(
         }
         }
     }
-    const auto rowBytes = GraphicsImageValidation::minimumRowBytes(format, static_cast<int>(imageWidth));
+    // Non-packed pylon Bayer10/12 stores each sample in a 16-bit little-endian word.
+    const auto rowBytes = wordAlignedBayer ? 2U * imageWidth
+        : GraphicsImageValidation::minimumRowBytes(format, static_cast<int>(imageWidth));
     if (!rowBytes || rowBytes > intMax || imageHeight > (std::numeric_limits<std::size_t>::max)() / rowBytes) {
         if (storageError) *storageError = GraphicsFrameError::Capacity;
         return std::nullopt;
@@ -1405,7 +1416,8 @@ std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertImageViewFrame(
     layout.data = static_cast<const std::uint8_t*>(part.data); layout.size = rowBytes * imageHeight;
     layout.width = static_cast<int>(imageWidth); layout.height = static_cast<int>(imageHeight);
     layout.stride = static_cast<int>(rowBytes); layout.pixelFormat = format;
-    layout.bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(format);
+    layout.bitsPerPixel = wordAlignedBayer ? 16 : GraphicsImageValidation::packedBitsPerPixel(format);
+    if (wordAlignedBayer) layout.bitAlignment = GraphicsImageBitAlignment::LeastSignificant;
     layout.sourceFormat = static_cast<int>(part.pixelType); layout.frameSequence = sequence;
     auto plan = planGraphicsImageWrite(layout);
     if (!plan) { if (storageError) *storageError = plan.error(); return std::nullopt; }
@@ -1430,6 +1442,7 @@ std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertImageViewFrame(
     GraphicsImage output;
     output.pixels = builder.seal(std::move(region)); output.width = layout.width; output.height = layout.height;
     output.stride = layout.stride; output.pixelFormat = format; output.bitsPerPixel = layout.bitsPerPixel;
+    output.bitAlignment = layout.bitAlignment;
     output.sourceFormat = layout.sourceFormat; output.frameSequence = sequence;
     if (cancelled && cancelled->load(std::memory_order_acquire)) {
         if (storageError) *storageError = GraphicsFrameError::Disconnected; return std::nullopt;
