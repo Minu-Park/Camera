@@ -388,7 +388,8 @@ bool Camera::openLocked(const string& cameraName, bool exactIdentity, std::strin
 }
 
 bool Camera::openAttached(Pylon::IPylonDevice* device, std::string* errorOut){
-    const auto cleanupFailedOpen = [this]{
+    bool attached = false;
+    const auto cleanupFailedOpen = [this, &attached, &device]{
         try{
             requestStop();
             _deviceAvailable.store(false, std::memory_order_release);
@@ -404,6 +405,10 @@ bool Camera::openAttached(Pylon::IPylonDevice* device, std::string* errorOut){
             }
             if(_currentCamera.IsPylonDeviceAttached()){
                 _currentCamera.DestroyDevice();
+            } else if (!attached && device) {
+                // Attach never took ownership of the created device.
+                Pylon::CTlFactory::GetInstance().DestroyDevice(device);
+                device = nullptr;
             }
         }catch(const GenericException &e){
             CameraSystem::syslog(e.GetDescription(), true);
@@ -415,8 +420,14 @@ bool Camera::openAttached(Pylon::IPylonDevice* device, std::string* errorOut){
     try{
         _deviceAvailable.store(false, std::memory_order_release);
         clearNodeEventHandlers();
-        CameraSystem::syslog("Try to open the selected camera.");
+        std::string cameraName;
+        try{
+            cameraName = device->GetDeviceInfo().GetFullName().c_str();
+        }catch(...){
+        }
+        CameraSystem::syslog("Try to open " + (cameraName.empty() ? std::string("any one of the cameras on this system") : cameraName) + ".");
         _currentCamera.Attach(device, Cleanup_Delete);
+        attached = true;
         _currentCamera.Open();
         if(_currentCamera.IsOpen()){
             markOpened(_currentCamera);
@@ -491,49 +502,6 @@ bool Camera::closeLocked(std::string* errorOut){
 }
 
 std::vector<CameraDeviceDescriptor> Camera::deviceCatalog(bool refresh) const { return _system->deviceCatalog(refresh); }
-
-std::vector<CameraDeviceDescriptor> Camera::deviceCatalogAfterInitialDiscovery(
-    std::chrono::milliseconds waitLimit, const std::function<bool()>& cancellationRequested) const
-{
-    return _system->deviceCatalogAfterInitialDiscovery(waitLimit, cancellationRequested);
-}
-
-CameraInitialDiscoveryAwait Camera::awaitInitialDiscoveryForTarget(
-    std::chrono::milliseconds waitLimit, const std::function<bool()>& cancellationRequested) const
-{
-    return _system->awaitInitialDiscoveryForTarget(waitLimit, cancellationRequested);
-}
-
-void Camera::wakeInitialDiscoveryWaiters() const { _system->wakeInitialDiscoveryWaiters(); }
-
-std::string Camera::deviceSerialNumber(const std::string& deviceId) const {
-    for (const auto& target : _system->deviceCatalog(false)) {
-        if (target.id == deviceId) return target.serial;
-    }
-    return {};
-}
-
-CameraConnectionState Camera::connectionState() const {
-    std::lock_guard<std::mutex> lock(_connectionStateMutex);
-    const bool connected = _deviceAvailable.load(std::memory_order_acquire);
-    return {connected, _connectionGeneration.load(std::memory_order_acquire), connected ? _connectedDeviceId : std::string(), connected ? _connectedCameraName : std::string()};
-}
-
-CameraConnectionOutcome Camera::controlConnection(bool connect, const std::string& deviceId, std::uint64_t expectedGeneration,
-        CameraConnectionState* result, std::string* errorOut) {
-    if (errorOut) errorOut->clear();
-    std::unique_lock<std::mutex> lifecycle(_featureLifecycleMutex, std::try_to_lock);
-    if (!lifecycle.owns_lock()) return CameraConnectionOutcome::Busy;
-    if (_connectionGeneration.load(std::memory_order_acquire) != expectedGeneration) return CameraConnectionOutcome::Conflict;
-    if (connect && _deviceAvailable.load(std::memory_order_acquire)) return CameraConnectionOutcome::AlreadyConnected;
-    if (connect) {
-        const auto targets = deviceCatalog(false);
-        if (deviceId.empty() || std::none_of(targets.begin(), targets.end(), [&](const auto& target) { return target.id == deviceId; })) return CameraConnectionOutcome::NotFound;
-    }
-    const bool ok = connect ? openLocked(deviceId, true, errorOut) : closeLocked(errorOut);
-    if (result) *result = connectionState();
-    return ok ? CameraConnectionOutcome::Success : CameraConnectionOutcome::Failed;
-}
 
 std::string Camera::getConnectedCameraName() const
 {
@@ -879,14 +847,6 @@ CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction ac
     return startAcquisition(action, GrabRunFinished{});
 }
 
-CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction action, GrabFinished finished)
-{
-    const GrabRunFinished detail = [finished = std::move(finished)](const std::size_t delivered, bool, const std::string&) {
-        if (finished) finished(delivered);
-    };
-    return startAcquisition(action, std::move(detail));
-}
-
 CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction action, GrabRunFinished finished)
 {
     CameraAcquisitionStart result;
@@ -1143,11 +1103,6 @@ void Camera::clearNodeUpdatedCallbacks()
     clearCallbacks(_nodeCallbackMutex, _nodeCallbacks);
 }
 
-void Camera::notifyFeaturesChanged()
-{
-    refreshAcquisitionCapabilities();
-    dispatchCallbacks(_nodeCallbackMutex, _nodeCallbacks, std::string("Root"));
-}
 
 void Camera::OnAttached(CInstantCamera &camera){
     auto from = "[Info " + to_string(_allottedNumber)  +"] " + safeCameraName(camera, getConnectedCameraName());
@@ -1256,7 +1211,6 @@ void Camera::markOpened(CInstantCamera& camera)
     {
         std::lock_guard<std::mutex> lock(_connectionStateMutex);
         _connectedCameraName = cameraName;
-        _connectedDeviceId = camera.GetDeviceInfo().GetFullName().c_str();
         wasAvailable = _deviceAvailable.exchange(true, std::memory_order_acq_rel);
         if (!wasAvailable) _connectionGeneration.fetch_add(1, std::memory_order_acq_rel);
     }

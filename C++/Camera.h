@@ -64,23 +64,10 @@ struct CameraAcquisitionCapabilities {
 };
 /** @brief Copies a transport-owned target identity independently of feature widgets. */
 struct CameraDeviceDescriptor { std::string id; std::string displayName; std::string serial; };
-/** @brief Classifies one bounded wait for the terminal startup catalog. */
-enum class CameraInitialDiscoveryWait { Published, TimedOut, Cancelled, Failed };
-/** @brief Copies the outcome of one bounded terminal-catalog wait. */
-struct CameraInitialDiscoveryAwait {
-    std::vector<CameraDeviceDescriptor> catalog;
-    CameraInitialDiscoveryWait wait = CameraInitialDiscoveryWait::Published;
-    std::string error;
-};
-/** @brief Copies current logical connection identity without querying SDK features. */
-struct CameraConnectionState { bool connected = false; std::uint64_t generation = 0; std::string deviceId; std::string displayName; };
-/** @brief Distinguishes refused lifecycle admission from actual SDK failure. */
-enum class CameraConnectionOutcome { Success, Busy, Conflict, AlreadyConnected, NotFound, Failed };
 class Camera : public Pylon::CConfigurationEventHandler,
                public Pylon::CCameraEventHandler
 {
     friend class CameraSystem;
-    friend class CameraRejectionSamplingTest;
 
 public:
     using CallbackId = size_t;
@@ -127,25 +114,6 @@ public:
     std::string getConnectedCameraName() const;
     /** @brief Copies the cached targets, or refreshes the catalog when requested. */
     std::vector<CameraDeviceDescriptor> deviceCatalog(bool refresh) const;
-    /** @brief Waits for a running startup scan before copying its first published targets. */
-    std::vector<CameraDeviceDescriptor> deviceCatalogAfterInitialDiscovery(
-        std::chrono::milliseconds waitLimit, const std::function<bool()>& cancellationRequested = {}) const;
-    /** @brief Waits for the terminal startup catalog and reports a typed result, timeout included. */
-    CameraInitialDiscoveryAwait awaitInitialDiscoveryForTarget(
-        std::chrono::milliseconds waitLimit, const std::function<bool()>& cancellationRequested = {}) const;
-    /** @brief Wakes a target observer when this session's controller is closing. */
-    void wakeInitialDiscoveryWaiters() const;
-    /** @brief Copies the device serial for one exact target, or an empty string when absent. */
-    std::string deviceSerialNumber(const std::string& deviceId) const;
-    /** @brief Copies logical connection state and its reconnect generation. */
-    CameraConnectionState connectionState() const;
-    /**
-     * @brief Admits exact target connect/disconnect without waiting or silently switching a live connection.
-     * @param errorOut When non-null, cleared on entry and filled with the SDK exception detail on failure.
-     */
-    CameraConnectionOutcome controlConnection(bool connect, const std::string& deviceId, std::uint64_t expectedGeneration,
-        CameraConnectionState* result, std::string* errorOut = nullptr);
-
     /** @brief Reports one grab worker ending, why it ended, and whether a stop was requested. */
     using GrabRunFinished = std::function<void(std::size_t delivered, bool stoppedByRequest, const std::string& reason)>;
     /** @brief Receives a physical-removal notification with the connected camera name. */
@@ -164,8 +132,6 @@ public:
     void clearDeviceRemovedCallbacks();
 
     using GrabCallback = std::function<void(const CPylonImage&, size_t frame, const CameraCaptureFacts& facts)>;
-    /** @brief Receives the delivered frame count after one grab worker ends. */
-    using GrabFinished = std::function<void(std::size_t delivered)>;
     /**
      * @brief Registers a callback for 2D grab results.
      * @param cb Callback invoked for every successfully grabbed 2D frame.
@@ -209,12 +175,6 @@ public:
      */
     CameraAcquisitionStart startAcquisition(CameraAcquisitionAction action);
     /**
-     * @brief Starts the action and reports its grabbed frame count when the grab worker ends.
-     * @param finished Called once on the grab worker with the delivered count; may be empty.
-     * @note A refused start does not call @p finished.
-     */
-    CameraAcquisitionStart startAcquisition(CameraAcquisitionAction action, GrabFinished finished);
-    /**
      * @brief Starts the action and reports how its grab worker ended.
      * @param finished Called once on the grab worker; may be empty. A refused start does not call it.
      */
@@ -257,9 +217,6 @@ public:
      * @brief Removes every registered node update callback.
      */
     void clearNodeUpdatedCallbacks();
-    /** @brief Publishes a root invalidation after external feature work releases SDK locks. */
-    void notifyFeaturesChanged();
-
 private:
     enum class StreamKind
     {
@@ -270,7 +227,6 @@ private:
     CameraSystem *_system;
     mutable std::mutex _connectionStateMutex;
     std::string _connectedCameraName;
-    std::string _connectedDeviceId;
     /** @brief Shares SDK setup behind the existing lifecycle lock. */
     bool openLocked(const std::string& cameraName, bool exactIdentity = false, std::string* errorOut = nullptr);
     /** @brief Attaches and opens one created device; the caller holds the lifecycle lock. */

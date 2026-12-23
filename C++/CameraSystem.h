@@ -12,10 +12,7 @@
 #include <pylon/PylonIncludes.h>
 #include "Camera.h"
 
-#include <chrono>
-#include <atomic>
 #include <cstddef>
-#include <condition_variable>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -36,16 +33,6 @@ public:
     std::vector<std::string> getCachedCameraList() const;
     /** @brief Copies cached identities, optionally refreshing them through the discovery authority. */
     std::vector<CameraDeviceDescriptor> deviceCatalog(bool refresh);
-    /** @brief Starts the one bounded worker startup scan without waiting for network discovery. */
-    void startInitialDiscovery(std::chrono::milliseconds discoveryWindow);
-    /** @brief Waits for a running initial scan, then copies its published target catalog. */
-    std::vector<CameraDeviceDescriptor> deviceCatalogAfterInitialDiscovery(
-        std::chrono::milliseconds waitLimit, const std::function<bool()>& cancellationRequested = {});
-    /** @brief Waits for the terminal startup catalog and reports a typed result, timeout included. */
-    CameraInitialDiscoveryAwait awaitInitialDiscoveryForTarget(
-        std::chrono::milliseconds waitLimit, const std::function<bool()>& cancellationRequested = {});
-    /** @brief Wakes first-target observers when their owning session is closing. */
-    void wakeInitialDiscoveryWaiters();
     bool isAccessible(const std::string &camera);
 
     CDeviceInfo getCameraInfo(const std::string &cameraName);
@@ -63,8 +50,6 @@ public:
 
 private:
     void updateCameraListImpl(bool report = true);
-    void runInitialDiscovery(std::chrono::milliseconds discoveryWindow);
-    void stopInitialDiscovery();
     std::vector<CameraDeviceDescriptor> deviceCatalogLocked() const;
 
     DeviceEnumerator _deviceEnumerator;
@@ -74,16 +59,6 @@ private:
     std::size_t _nextCameraNumber = 0;
     mutable std::mutex _mutex;
     std::mutex _enumerationMutex;
-    std::condition_variable _initialDiscoveryCondition;
-    bool _initialDiscoveryRunning = false;
-    bool _initialDiscoveryEnumerationInProgress = false;
-    std::string _initialDiscoveryError;
-    std::mutex _discoveryLifecycleMutex;
-    std::thread _initialDiscoveryThread;
-    bool _initialDiscoveryStarted = false;
-    std::atomic<bool> _stopInitialDiscoveryRequested{false};
-    std::mutex _discoveryStopMutex;
-    std::condition_variable _discoveryStopCondition;
 };
 
 

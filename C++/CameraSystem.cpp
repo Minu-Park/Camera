@@ -83,10 +83,6 @@ std::string CameraSystem::emptyDiscoveryMessage()
     return CameraDiscoveryDiagnostics::emptyDiscoveryMessage(environment);
 }
 
-namespace {
-
-} // namespace
-
 CameraSystem::CameraSystem() : CameraSystem(DeviceEnumerator{}) {}
 
 CameraSystem::CameraSystem(DeviceEnumerator deviceEnumerator)
@@ -96,7 +92,6 @@ CameraSystem::CameraSystem(DeviceEnumerator deviceEnumerator)
 }
 
 CameraSystem::~CameraSystem(){
-    stopInitialDiscovery();
     while(true){
         Camera* camera = nullptr;
         {
@@ -139,7 +134,6 @@ void CameraSystem::updateCameraListImpl(bool report)
             std::lock_guard<std::mutex> lock(_mutex);
             _devices.clear();
         }
-        _initialDiscoveryCondition.notify_all();
         throw;
     }
     if (report) {
@@ -153,7 +147,6 @@ void CameraSystem::updateCameraListImpl(bool report)
         _devices.clear();
         for (const auto& device : updated) _devices.push_back(device);
     }
-    _initialDiscoveryCondition.notify_all();
     if (report) {
         syslog("Updated the camera list: " + to_string(count) + " Camera(s) found.");
         if (count == 0 && !_deviceEnumerator && _tlFactory) reportEmptyDiscovery(*_tlFactory);
@@ -210,175 +203,7 @@ std::vector<string> CameraSystem::getCachedCameraList() const {
 std::vector<CameraDeviceDescriptor> CameraSystem::deviceCatalog(bool refresh) {
     if (refresh) updateCameraListImpl();
     std::lock_guard<std::mutex> lock(_mutex);
-    if (refresh && !_initialDiscoveryRunning) _initialDiscoveryError.clear();
     return deviceCatalogLocked();
-}
-
-void CameraSystem::startInitialDiscovery(std::chrono::milliseconds discoveryWindow)
-{
-    std::lock_guard<std::mutex> lifecycleLock(_discoveryLifecycleMutex);
-    if (_initialDiscoveryStarted) return;
-    _initialDiscoveryStarted = true;
-    _stopInitialDiscoveryRequested.store(false, std::memory_order_release);
-    {
-        std::lock_guard<std::mutex> lock(_mutex);
-        _initialDiscoveryError.clear();
-        _initialDiscoveryRunning = true;
-    }
-    try {
-        _initialDiscoveryThread = std::thread([this, discoveryWindow] {
-            runInitialDiscovery(discoveryWindow);
-        });
-    } catch (...) {
-        {
-            std::lock_guard<std::mutex> lock(_mutex);
-            _initialDiscoveryRunning = false;
-            _initialDiscoveryError = "The Camera startup discovery thread could not be started.";
-        }
-        _initialDiscoveryStarted = false;
-        _initialDiscoveryCondition.notify_all();
-        throw;
-    }
-}
-
-CameraInitialDiscoveryAwait CameraSystem::awaitInitialDiscoveryForTarget(
-    std::chrono::milliseconds waitLimit, const std::function<bool()>& cancellationRequested)
-{
-    std::unique_lock<std::mutex> lock(_mutex);
-    const auto deadline = std::chrono::steady_clock::now() + waitLimit;
-    while (_initialDiscoveryRunning && _devices.empty()) {
-        if (cancellationRequested && cancellationRequested()) {
-            return {{}, CameraInitialDiscoveryWait::Cancelled,
-                "Camera startup target observation was cancelled."};
-        }
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline && !_initialDiscoveryEnumerationInProgress) {
-            return {{}, CameraInitialDiscoveryWait::TimedOut,
-                "Camera startup discovery is still running; target observation timed out."};
-        }
-        const auto nextWait = now < deadline
-            ? std::min(std::chrono::milliseconds{50},
-                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now))
-            : std::chrono::milliseconds{50};
-        _initialDiscoveryCondition.wait_for(lock, nextWait);
-    }
-    if (cancellationRequested && cancellationRequested()) {
-        return {{}, CameraInitialDiscoveryWait::Cancelled,
-            "Camera startup target observation was cancelled."};
-    }
-    if (!_initialDiscoveryError.empty()) {
-        return {{}, CameraInitialDiscoveryWait::Failed, _initialDiscoveryError};
-    }
-    return {deviceCatalogLocked(), CameraInitialDiscoveryWait::Published, {}};
-}
-
-std::vector<CameraDeviceDescriptor> CameraSystem::deviceCatalogAfterInitialDiscovery(
-    std::chrono::milliseconds waitLimit, const std::function<bool()>& cancellationRequested)
-{
-    auto awaited = awaitInitialDiscoveryForTarget(waitLimit, cancellationRequested);
-    if (awaited.wait != CameraInitialDiscoveryWait::Published) {
-        throw std::runtime_error(awaited.error);
-    }
-    return awaited.catalog;
-}
-
-void CameraSystem::wakeInitialDiscoveryWaiters()
-{
-    _initialDiscoveryCondition.notify_all();
-}
-
-void CameraSystem::runInitialDiscovery(std::chrono::milliseconds discoveryWindow)
-{
-    const auto deadline = std::chrono::steady_clock::now() + discoveryWindow;
-    const auto retryInterval = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        std::chrono::seconds{1});
-    const auto minimumAttemptWindow = std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-        std::chrono::milliseconds{1});
-    std::size_t attempts = 0;
-    std::string error;
-    bool cancelled = false;
-    for (;;) {
-        if (_stopInitialDiscoveryRequested.load(std::memory_order_acquire)) {
-            cancelled = true;
-            break;
-        }
-        const auto attemptWindowRemaining = deadline - std::chrono::steady_clock::now();
-        // Do not start another SDK enumeration when its minimum start window has elapsed.
-        if (attempts > 0 && attemptWindowRemaining <= minimumAttemptWindow) break;
-        {
-            std::lock_guard<std::mutex> lock(_mutex);
-            _initialDiscoveryEnumerationInProgress = true;
-        }
-        try {
-            updateCameraListImpl(false);
-            ++attempts;
-        } catch (const GenericException& exception) {
-            error = exception.GetDescription();
-        } catch (const std::exception& exception) {
-            error = exception.what();
-        } catch (...) {
-            error = "Unknown exception during Camera startup discovery.";
-        }
-        bool finished = false;
-        bool stopRequested = false;
-        std::chrono::steady_clock::duration remaining{};
-        {
-            std::lock_guard<std::mutex> lock(_mutex);
-            _initialDiscoveryEnumerationInProgress = false;
-            stopRequested = _stopInitialDiscoveryRequested.load(std::memory_order_acquire);
-            const bool foundTargets = !_devices.empty();
-            const auto timeRemaining = deadline - std::chrono::steady_clock::now();
-            const bool windowElapsed = timeRemaining <= std::chrono::steady_clock::duration::zero();
-            const bool noAttemptWindowRemains = timeRemaining <= minimumAttemptWindow;
-            finished = !error.empty() || foundTargets || stopRequested || windowElapsed || noAttemptWindowRemains;
-            if (finished) {
-                _initialDiscoveryError = error;
-                _initialDiscoveryRunning = false;
-            } else {
-                remaining = timeRemaining;
-            }
-        }
-        _initialDiscoveryCondition.notify_all();
-        cancelled = cancelled || stopRequested;
-        if (!error.empty() || finished) break;
-
-        std::unique_lock<std::mutex> stopLock(_discoveryStopMutex);
-        _discoveryStopCondition.wait_for(stopLock, std::min(remaining, retryInterval), [this] {
-            return _stopInitialDiscoveryRequested.load(std::memory_order_acquire);
-        });
-    }
-
-    std::vector<CameraDeviceDescriptor> targets;
-    {
-        std::lock_guard<std::mutex> lock(_mutex);
-        _initialDiscoveryError = error;
-        _initialDiscoveryRunning = false;
-        targets = deviceCatalogLocked();
-    }
-    _initialDiscoveryCondition.notify_all();
-    if (!error.empty()) {
-        syslog("Initial Camera discovery failed: " + error, true);
-    } else {
-        syslog("Completed initial Camera discovery after " + to_string(attempts)
-            + " attempt(s) with " + to_string(targets.size()) + " Camera(s).");
-        if (targets.empty() && !cancelled && !_deviceEnumerator && _tlFactory) {
-            std::lock_guard<std::mutex> enumerationLock(_enumerationMutex);
-            reportEmptyDiscovery(*_tlFactory);
-        }
-        for (const auto& target : targets) syslog("-- " + target.displayName);
-    }
-}
-
-void CameraSystem::stopInitialDiscovery()
-{
-    std::thread thread;
-    {
-        std::lock_guard<std::mutex> lifecycleLock(_discoveryLifecycleMutex);
-        _stopInitialDiscoveryRequested.store(true, std::memory_order_release);
-        if (_initialDiscoveryThread.joinable()) thread = std::move(_initialDiscoveryThread);
-    }
-    _discoveryStopCondition.notify_all();
-    if (thread.joinable()) thread.join();
 }
 
 std::vector<CameraDeviceDescriptor> CameraSystem::deviceCatalogLocked() const {
