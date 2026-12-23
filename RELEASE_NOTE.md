@@ -12,6 +12,8 @@
 
 - Share bounded row copies across Stereo images, 2D SDK views and blaze companion images. Padding is skipped and missing bytes remain zero in frame-owned storage.
 
+- Preserve the original Bayer pattern and sensor bytes for 2D BayerGR8, BayerRG8, BayerGB8 and BayerBG8. These inputs no longer appear as monochrome.
+
 - Resolve exact Camera parameter targets in one path for reads, writes and commands. Connection, scope and node type checks are shared; operation-specific validation, effects and readback are unchanged.
 
 - Ship the contract-2 full-panel QML (`ui/DevicePanel.qml`) composed from Playground.UI: target picker and lifecycle glyphs, scope tabs with the feature tree, declared actions and the counter status bar over the Host `devicePanel` bridge. Prompts, faults, failures and active operations stay in the Host safety frame; the native panel remains the fallback.

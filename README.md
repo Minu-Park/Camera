@@ -98,6 +98,11 @@ Long-running acquisition logs a sampled worker-progress record every ten seconds
 
 Multipart 3D buffers remain SDK-owned for the callback duration. Consumers that retain data after the callback must create their own validated representation. Blaze range diagnostics retain the SDK's readable byte count when available and distinguish the SDK-reported row stride from the stride chosen by the adapter.
 
+For ordinary 2D BayerGR8, BayerRG8, BayerGB8 and BayerBG8 images, the adapter
+publishes the matching GE Bayer format and the original one-byte sensor samples.
+It copies only the image bytes, not SDK row padding, into frame-owned storage.
+GE can demosaic the declared pattern for display without replacing the raw frame.
+
 ## Validation
 
 The feature authority also serializes connection setup and teardown. Supplying the optional `busy` output to `accessFeatures()` selects nonwaiting admission; competing feature/lifecycle work returns false with busy set. Without that output, existing worker writes wait for their serialized turn. SDK calls inside an admitted turn retain vendor timeout behavior. Invoke the entry point from consumer command workers or the owning GUI adapter, never recursively from its callback or from a vendor lifecycle callback. The software emulator test covers exact readback, competing work rejection and reconnect identities; it opens only a device with the pylon emulation class, even when other devices are discoverable.
