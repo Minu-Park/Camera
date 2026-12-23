@@ -648,7 +648,7 @@ void Camera::configureStereoMiniStream(GenApi::INodeMap& nodeMap)
     _scene3DProfile = std::move(profile);
 }
 
-bool Camera::grab(const size_t frames, GrabRunFinished finished){
+bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& reason){
     try{
         if(!isOpened()) return false;
         if(_isRunning.load(std::memory_order_acquire)) return false;
@@ -825,21 +825,28 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished){
         });
         return true;
     }catch(const GenericException &e){
-        _isRunning.store(false, std::memory_order_release);
-        try{
-            if(_currentCamera.IsGrabbing()) _currentCamera.StopGrabbing();
-        }catch(...){
-        }
-        CameraSystem::syslog(e.GetDescription(),true);
+        reason = e.GetDescription();
     }catch(const std::exception &e){
-        _isRunning.store(false, std::memory_order_release);
-        try{
-            if(_currentCamera.IsGrabbing()) _currentCamera.StopGrabbing();
-        }catch(...){
-        }
-        CameraSystem::syslog(std::string("Camera grab start failed: ") + e.what(), true);
+        reason = e.what();
     }
+    abandonGrabStart();
+    CameraSystem::syslog("Camera grab start failed: " + reason, true);
     return false;
+}
+
+void Camera::abandonGrabStart(){
+    _isRunning.store(false, std::memory_order_release);
+    try{
+        if(_currentCamera.IsGrabbing()) _currentCamera.StopGrabbing();
+        // StartGrabbing() locks the parameters of the camera and leaves them locked when it throws.
+        // AcquisitionMode would then refuse every later start until the camera is connected again.
+        GenApi::CIntegerPtr locked(_currentCamera.GetNodeMap().GetNode("TLParamsLocked"));
+        if(locked.IsValid() && GenApi::IsWritable(locked)) locked->SetValue(0);
+    }catch(const GenericException &e){
+        CameraSystem::syslog(std::string("[WARN] Cleanup of a failed grab start failed: ") + e.GetDescription(), true);
+    }catch(const std::exception &e){
+        CameraSystem::syslog(std::string("[WARN] Cleanup of a failed grab start failed: ") + e.what(), true);
+    }
 }
 
 CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction action)
@@ -874,8 +881,10 @@ CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction ac
     }
 
     const size_t frames = action == CameraAcquisitionAction::Single ? 1U : 0U;
-    if (!grab(frames, std::move(finished))) {
-        result.reason = "Camera acquisition did not start.";
+    std::string refusal;
+    if (!grab(frames, std::move(finished), refusal)) {
+        result.reason = refusal.empty() ? "Camera acquisition did not start."
+                                        : "Camera acquisition did not start: " + refusal;
         return result;
     }
     result.started = true;

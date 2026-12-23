@@ -128,9 +128,9 @@ It includes the manifest, icon and SDK identity. Building the default targets
 already stages the package. Use a fresh build directory or explicitly update
 `PlaygroundPluginSDK_DIR` when selecting another SDK. The tests in this
 repository build and run against the installed SDK alone, offscreen and
-without hardware; the parameter mapping test uses the pylon camera emulator
-(`PYLON_CAMEMU=2`, set by CTest) when the vendor SDK provides it. Without one, CTest
-reports the test as skipped; an emulator that is found but does not open is a failure. This Release software gate does not establish physical-device,
+without hardware; the parameter mapping and acquisition start tests use the pylon camera emulator
+(`PYLON_CAMEMU`, set by CTest) when the vendor SDK provides it. Without one, CTest
+reports them as skipped; an emulator that is found but does not open is a failure. This Release software gate does not establish physical-device,
 Debug or cross-platform acceptance.
 Set `CMAKE_BUILD_TYPE=Release` for a single-configuration generator. The staged
 package links no Qt Widgets, `Playground::UI` (DesignSystem) library or OpenGL; check

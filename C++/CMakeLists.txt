@@ -431,6 +431,23 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
             COMMAND camera_discovery_diagnostics_test
         )
 
+        add_executable(camera_acquisition_start_test
+            Utility/PlaygroundAdapter/Tests/AcquisitionStartTest.cpp
+        )
+        target_link_libraries(camera_acquisition_start_test
+            PRIVATE
+                Camera
+        )
+        add_test(
+            NAME camera_acquisition_start_test
+            COMMAND camera_acquisition_start_test
+        )
+        set_tests_properties(camera_acquisition_start_test PROPERTIES
+            ENVIRONMENT "PYLON_CAMEMU=1"
+            SKIP_RETURN_CODE 77
+            TIMEOUT 120
+        )
+
         # The mapping test includes the Plugin SDK header; it needs the installed SDK.
         set(camera_parameter_mapping_available OFF)
         if(CAMERA_BUILD_PLAYGROUND_PLUGIN)

@@ -280,9 +280,12 @@ private:
      * @brief Arms pylon acquisition after the caller has applied AcquisitionMode.
      * @param frames Number of frames to deliver, or zero for continuous mode.
      * @param finished Called once on the grab worker with the delivered count.
+     * @param reason Receives why pylon refused the start.
      * @return `true` when the grab worker started.
      */
-    bool grab(size_t frames, GrabRunFinished finished);
+    bool grab(size_t frames, GrabRunFinished finished, std::string& reason);
+    /** @brief Leaves the camera ready for another start after pylon refused one. */
+    void abandonGrabStart();
     /** @brief Writes AcquisitionMode and refreshes the cached Single availability. */
     bool writeAcquisitionMode(const std::string& desired, std::string* previous,
         std::string* current, std::string* reason);
