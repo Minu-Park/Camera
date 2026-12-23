@@ -1367,15 +1367,26 @@ std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertImageViewFrame(
     }
     auto format = degenerate ? GraphicsImagePixelFormat::Mono8 : graphicsPixelFormat(part.pixelType);
     if (format == GraphicsImagePixelFormat::Unknown) {
-        std::uint32_t bits = 0U;
-        try { bits = Pylon::BitPerPixel(part.pixelType); } catch (const Pylon::GenericException&) {}
-        switch (bits) {
-        case 16U: format = GraphicsImagePixelFormat::Mono16; break;
-        case 24U: format = GraphicsImagePixelFormat::RGB24; break;
-        case 32U: format = GraphicsImagePixelFormat::Mono32; break;
-        default: format = GraphicsImagePixelFormat::Mono8; break;
+        // A 2D Bayer image carries one raw sample per pixel, not monochrome.
+        // Pass its CFA through without invoking the pylon color converter.
+        switch (part.pixelType) {
+        case Pylon::PixelType_BayerGR8: format = GraphicsImagePixelFormat::BayerGR8; break;
+        case Pylon::PixelType_BayerRG8: format = GraphicsImagePixelFormat::BayerRG8; break;
+        case Pylon::PixelType_BayerGB8: format = GraphicsImagePixelFormat::BayerGB8; break;
+        case Pylon::PixelType_BayerBG8: format = GraphicsImagePixelFormat::BayerBG8; break;
+        default: {
+            std::uint32_t bits = 0U;
+            try { bits = Pylon::BitPerPixel(part.pixelType); } catch (const Pylon::GenericException&) {}
+            switch (bits) {
+            case 16U: format = GraphicsImagePixelFormat::Mono16; break;
+            case 24U: format = GraphicsImagePixelFormat::RGB24; break;
+            case 32U: format = GraphicsImagePixelFormat::Mono32; break;
+            default: format = GraphicsImagePixelFormat::Mono8; break;
+            }
+            recordImageRejection(rejection, evidence, PylonImageRejection::Reason::UnsupportedFormat);
+            break;
         }
-        recordImageRejection(rejection, evidence, PylonImageRejection::Reason::UnsupportedFormat);
+        }
     }
     const auto rowBytes = GraphicsImageValidation::minimumRowBytes(format, static_cast<int>(imageWidth));
     if (!rowBytes || rowBytes > intMax || imageHeight > (std::numeric_limits<std::size_t>::max)() / rowBytes) {

@@ -9,6 +9,7 @@
 #include <pylon/PylonDataContainer.h>
 #include <pylon/PylonImage.h>
 
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <atomic>
@@ -218,6 +219,57 @@ public:
 static_assert(std::is_const_v<std::remove_reference_t<decltype(*std::declval<GraphicsSpan<std::uint8_t>>().data())>>);
 static_assert(std::is_const_v<std::remove_reference_t<decltype(std::declval<GraphicsFrame>().ranges().front())>>);
 
+// Use the same CPylonImage -> DeviceFrame entry as the 2D grab callback.
+static void verifyBayer8FrameDelivery(const PylonGraphicsFrameAdapter& adapter)
+{
+    constexpr unsigned side = 6U;
+    constexpr std::uint8_t red = 220U, green = 64U, blue = 8U;
+    using Format = GraphicsImagePixelFormat;
+    using Cfa = GraphicsImageCfaPattern;
+    const struct {
+        Pylon::EPixelType pylon;
+        Format format;
+        Cfa cfa;
+        std::array<std::uint8_t, 4> tile;
+    } cases[] = {
+        {Pylon::PixelType_BayerGR8, Format::BayerGR8, Cfa::GR, {green,red,blue,green}},
+        {Pylon::PixelType_BayerRG8, Format::BayerRG8, Cfa::RG, {red,green,green,blue}},
+        {Pylon::PixelType_BayerGB8, Format::BayerGB8, Cfa::GB, {green,blue,red,green}},
+        {Pylon::PixelType_BayerBG8, Format::BayerBG8, Cfa::BG, {blue,green,green,red}},
+    };
+    for (const auto& test : cases) {
+        auto image = Pylon::CPylonImage::Create(test.pylon, side, side, 3U);
+        std::size_t stride = 0U;
+        assert(image.GetStride(stride) && stride == side + 3U);
+        auto* bytes = static_cast<std::uint8_t*>(image.GetBuffer());
+        std::memset(bytes, 0xee, image.GetImageSize());
+        for (unsigned y = 0; y < side; ++y)
+            for (unsigned x = 0; x < side; ++x)
+                bytes[y * stride + x] = test.tile[(y % 2U) * 2U + x % 2U];
+
+        TrackedContextSource storage(GraphicsFrameContext::local());
+        std::optional<PylonImageRejection> diagnostic;
+        GraphicsFrameError error = GraphicsFrameError::None;
+        const auto delivered = adapter.convertGraphicsImageDeviceFrame(
+            image, {}, storage, 101U, &diagnostic, &error);
+        assert(delivered && delivered->payload.hasImage() && error == GraphicsFrameError::None);
+        const auto& out = delivered->payload.images().front().payload;
+        assert(out.pixelFormat == test.format);
+        assert(!diagnostic);
+        assert(graphicsImagePixelFormatInfo(out.pixelFormat).cfa == test.cfa);
+        assert(out.sourceFormat == static_cast<int>(test.pylon) && out.frameSequence == 101U);
+        assert(out.width == side && out.height == side && out.bitsPerPixel == 8 && out.stride == side);
+        assert(storage.calls == 1U && storage.requestedBytes == side * side);
+        assert(out.pixels.size() == side * side && out.data() != bytes);
+
+        // Reusing the pylon buffer must not change the frame-owned CFA bytes.
+        std::memset(bytes, 0, image.GetImageSize());
+        for (unsigned y = 0; y < side; ++y)
+            for (unsigned x = 0; x < side; ++x)
+                assert(out.data()[y * side + x] == test.tile[(y % 2U) * 2U + x % 2U]);
+    }
+}
+
 // Exercise the published companion image, not the independently decoded range channels.
 static void verifyCompanionRows(const PylonGraphicsFrameAdapter& pylon)
 {
@@ -296,6 +348,7 @@ int main()
     bytes[stride + 1U] = 4U;
 
     PylonGraphicsFrameAdapter adapter;
+    verifyBayer8FrameDelivery(adapter);
     verifyCompanionRows(adapter);
     GraphicsFrameBuilder imageBuilder;
     const GraphicsImage image = adapter.convertGraphicsImage(source, imageBuilder, 42U);
@@ -498,7 +551,7 @@ int main()
         const std::uint8_t paddedExpected[] = {1,2,4,5};
         verify(6, 3, Pylon::PixelType_Mono8, paddedExpected, std::nullopt);
         const std::uint8_t unknownExpected[] = {1,2,3,4};
-        verify(4, 2, Pylon::PixelType_BayerGR8, unknownExpected, PylonImageRejection::Reason::UnsupportedFormat);
+        verify(4, 2, Pylon::PixelType_Coord3D_C8, unknownExpected, PylonImageRejection::Reason::UnsupportedFormat);
         part.bytes = 0;
         std::optional<PylonImageRejection> missing;
         assert(!adapter.convertImageViewFrame(part, tracked, 101U, &missing));
