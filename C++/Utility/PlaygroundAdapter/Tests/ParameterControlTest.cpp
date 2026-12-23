@@ -2209,7 +2209,7 @@ private slots:
     }
     void emulatedSingleAndLiveFollowAcquisitionMode() {
         qputenv("PYLON_CAMEMU", "1");
-        auto& system = *_system;
+        CameraSystem system(enumerateEmulators);
         std::string emulator;
         for (const auto& name : system.getCameraList()) {
             if (std::string(system.getCameraInfo(name).GetDeviceClass().c_str()) == "BaslerCamEmu") {
@@ -2219,8 +2219,19 @@ private slots:
         if (emulator.empty()) QSKIP("The pylon camera emulator is not installed.");
         auto* camera = system.addCamera(); QVERIFY(camera);
         {
+        struct FrameStorage final : GraphicsFrameContextSource {
+            std::atomic_bool refused{false};
+            std::atomic<unsigned> requests{0};
+
+            GraphicsResult<GraphicsFrameContext> beginFrame(std::size_t) noexcept override {
+                ++requests;
+                if (refused.load()) return GraphicsFrameError::ClassRefused;
+                return GraphicsFrameContext::local();
+            }
+        };
+        auto storage = std::make_shared<FrameStorage>();
         CameraSourceController controller(camera);
-        controller.setFrameContextSource(std::make_shared<GraphicsLocalFrameContextSource>());
+        controller.setFrameContextSource(storage);
         auto* connection = qobject_cast<IDeviceConnectionControl*>(&controller); QVERIFY(connection);
         const auto run = [](auto& future) {
             const bool ready = future.wait_for(std::chrono::seconds(30)) == std::future_status::ready;
@@ -2289,6 +2300,24 @@ private slots:
         std::string mode, modeError;
         QVERIFY2(readMode(&mode, &modeError), modeError.c_str());
         QCOMPARE(mode, std::string("SingleFrame"));
+
+        // An SDK grab is not a delivered Single frame if the host refuses its storage.
+        const unsigned requests = storage->requests.load();
+        storage->refused = true;
+        const auto dropped = invoke([&](auto done) { return connection->requestSingle(connectionId, done); });
+        QCOMPARE(storage->requests.load(), requests + 1U);
+        QCOMPARE(camera->runtimeDiagnostics().delivered, std::uint64_t{1});
+        QCOMPARE(frames.load(), 1);
+        QCOMPARE(dropped.error, DeviceConnectionError::BackendFailure);
+        QCOMPARE(dropped.effect, DeviceConnectionEffect::Applied);
+        QCOMPARE(dropped.message, std::string("Camera frame storage class was refused."));
+        QVERIFY(dropped.state && dropped.state->connected && !dropped.state->live);
+        QCOMPARE(dropped.state->connectionId, connectionId);
+
+        storage->refused = false;
+        single = invoke([&](auto done) { return connection->requestSingle(connectionId, done); });
+        QVERIFY2(single.error == DeviceConnectionError::None, single.message.c_str());
+        QCOMPARE(frames.load(), 2);
 
         frames.store(0);
         auto live = invoke([&](auto done) { return connection->requestLiveStart(connectionId, done); });

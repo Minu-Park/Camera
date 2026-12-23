@@ -85,6 +85,12 @@ if (camera->open()) {
 
 Grab callbacks run on an acquisition thread. Do not update GUI objects directly from a callback. Free-run acquisition uses `GrabStrategy_LatestImageOnly` with six SDK buffers; a callback return does not release a host admission credit, and the acquisition worker never waits for consumer processing. When the consumer falls behind, pylon keeps the newest completed image and overwrites older buffered images instead of stalling acquisition. The parameter controller coalesces duplicate feature-node notifications and defers live feature refresh until grabbing stops, preventing camera-event traffic from growing the host's event queue. Deregister callbacks, stop acquisition, close the camera, and remove it from `CameraSystem` before destroying dependent consumer state.
 
+The Playground Single action reports success only after the Camera adapter delivers
+the resulting `DeviceFrame` to its frame consumer. A successful pylon grab alone
+is not a delivery: if frame storage cannot be obtained, the action reports a
+failed capture and the exact connection can be used again. Adapter delivery
+does not attest later host presentation.
+
 Long-running acquisition logs a sampled worker-progress record every ten seconds and warns when a frame callback takes at least 500 ms. These diagnostics distinguish SDK receive activity from consumer/presentation backpressure without changing ordered frame delivery.
 
 Multipart 3D buffers remain SDK-owned for the callback duration. Consumers that retain data after the callback must create their own validated representation. Blaze range diagnostics retain the SDK's readable byte count when available and distinguish the SDK-reported row stride from the stride chosen by the adapter.

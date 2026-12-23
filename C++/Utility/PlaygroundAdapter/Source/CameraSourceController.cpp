@@ -127,18 +127,20 @@ CameraSourceController::~CameraSourceController() {
     deregisterCallbacks();
 }
 
-void CameraSourceController::beginRejectionRun(const bool single) {
+void CameraSourceController::beginRejectionRun(
+    const bool single, std::shared_ptr<std::atomic_bool> delivered) {
     cancelFrameRun();
     _graphicsStream.reset();
     _droppedFrames.store(0, std::memory_order_relaxed);
     _refusedFrames.store(0, std::memory_order_relaxed);
     _graphicsStream = std::make_unique<PylonGraphicsFrameStream>(
         _camera,
-        [this](DeviceFrame&& frame, unsigned int sourceIndex) {
+        [this, delivered = std::move(delivered)](DeviceFrame&& frame, unsigned int sourceIndex) {
             const auto consumer = std::atomic_load(&_frameConsumer);
             if (!consumer) return;
             frame.frameSeq = _frameSeq.fetch_add(1, std::memory_order_relaxed);
             (*consumer)(std::move(frame), sourceIndex);
+            if (delivered) delivered->store(true, std::memory_order_release);
         },
         [this](const PylonImageRejection& evidence) { reportImageRejection(evidence); },
         [this](const PylonRangeRejection& evidence) { reportRangeRejection(evidence); },
