@@ -6,18 +6,16 @@
  */
 
 #include "PylonAssemblyRejection.h"
-#include "engine/GraphicsFrameAdapter.h"
-#include "engine/GraphicsImageWriter.h"
+#include <GraphicsEngine/GraphicsFrame.h>
 
 #include <pylon/PylonIncludes.h>
 
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <limits>
-#include <mutex>
 #include <optional>
+
+struct CameraCaptureFacts;
 
 /** @brief One scalar component view mapped from a pylon data container. */
 struct BlazeScalarSource
@@ -60,27 +58,33 @@ struct BlazeRangeSource
 class BlazeGraphicsFrameAdapter final
 {
 public:
-    BlazeGraphicsFrameAdapter() = default;
-    ~BlazeGraphicsFrameAdapter() = default;
+    /** Adds the selected blaze parts to @p builder; the caller publishes it. */
+    [[nodiscard]] bool convertSourceToBuilder(
+        const BlazeRangeSource& source,
+        const GraphicsFrameRequest& request,
+        GraphicsFrameBuilder& builder,
+        const CameraCaptureFacts* capture = nullptr,
+        std::uint64_t frameSequence = 0U,
+        std::optional<PylonRangeRejection>* rejection = nullptr,
+        PylonFrameAnomalies* anomalies = nullptr) const;
 
-    /** Converts a neutral source view; the pylon adapter and tests share it. */
+    /** Converts a neutral source view into one frame in @p contextSource. */
     [[nodiscard]] std::optional<GraphicsFrame> convertSource(
         const BlazeRangeSource& source,
         const GraphicsFrameRequest& request,
         GraphicsFrameContextSource& contextSource,
         std::uint64_t frameSequence = 0U,
         std::optional<PylonRangeRejection>* rejection = nullptr,
-        PylonFrameAnomalies* anomalies = nullptr) const;
+        PylonFrameAnomalies* anomalies = nullptr,
+        const CameraCaptureFacts* capture = nullptr) const;
 
-    /** Converts a container and optionally reports the first failed range rule. */
-    [[nodiscard]] std::optional<GraphicsFrame> convertGraphicsFrame(
+    /** Adds the blaze parts of @p container to @p builder; the caller publishes it. */
+    [[nodiscard]] bool convertGraphicsFrameToBuilder(
         const Pylon::CPylonDataContainer& container,
         const GraphicsFrameRequest& request,
-        GraphicsFrameContextSource& contextSource,
-        std::uint64_t frameSequence,
-        std::optional<PylonRangeRejection>* rejection,
-        GraphicsFrameError* storageError,
-        const std::atomic<bool>* cancelled,
+        GraphicsFrameBuilder& builder,
+        const CameraCaptureFacts* capture = nullptr,
+        std::uint64_t frameSequence = 0U,
+        std::optional<PylonRangeRejection>* rejection = nullptr,
         PylonFrameAnomalies* anomalies = nullptr) const;
-
 };

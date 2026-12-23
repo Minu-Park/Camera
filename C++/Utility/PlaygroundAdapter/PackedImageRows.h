@@ -1,7 +1,5 @@
 #pragma once
 
-#include "engine/GraphicsImageWriter.h"
-
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -9,17 +7,18 @@
 
 namespace CameraAdapterDetail {
 
-/** Pack the SDK bytes into a region reserved for layout, leaving short and missing rows zero-padded. */
-inline void copyPackedRows(GraphicsWriteRegion<std::uint8_t>& region, const GraphicsImageWriteLayout& layout,
-                           const void* data, std::size_t readable, std::size_t stride) noexcept
+/** @brief Packs SDK rows into destination rows, leaving short and missing bytes zero. */
+inline void copyPackedRows(std::uint8_t* destination, const std::size_t destinationRowBytes,
+                           const std::size_t height, const void* data, std::size_t readable,
+                           std::size_t stride) noexcept
 {
-    const auto rowBytes = static_cast<std::size_t>(layout.strideBytes);
-    if (!stride) stride = rowBytes;
-    const auto copyBytes = (std::min)(rowBytes, stride);
+    if (!destination) return;
+    if (!stride) stride = destinationRowBytes;
+    const auto copyBytes = (std::min)(destinationRowBytes, stride);
     const auto* input = static_cast<const std::uint8_t*>(data);
-    std::memset(region.data(), 0, region.size());
-    for (int y = 0; y < layout.height; ++y) {
-        std::memcpy(region.data() + y * rowBytes, input, (std::min)(copyBytes, readable));
+    std::memset(destination, 0, destinationRowBytes * height);
+    for (std::size_t y = 0; y < height; ++y) {
+        std::memcpy(destination + y * destinationRowBytes, input, (std::min)(copyBytes, readable));
         if (readable <= stride) break;
         input += stride;
         readable -= stride;

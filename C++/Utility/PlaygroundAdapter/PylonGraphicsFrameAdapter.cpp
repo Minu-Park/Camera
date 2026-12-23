@@ -1,19 +1,15 @@
 #include "PylonGraphicsFrameAdapter.h"
 #include "PackedImageRows.h"
-#include "PylonFrameMetadata.h"
-
-#include "engine/detail/GraphicsWriteLayout.h"
-#include "graphics/data/GraphicsRangeFrameWriter.h"
 
 #include <pylon/ImageFormatConverter.h>
 
 #include <algorithm>
-#include <cstring>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstdio>
+#include <cstring>
 #include <limits>
+#include <string>
 #include <utility>
 
 namespace {
@@ -36,8 +32,10 @@ using StereoParts = CameraStereoParts;
     view.width = part.GetWidth(); view.height = part.GetHeight();
     view.pixelType = part.GetPixelType(); view.padding = part.GetPaddingX();
     view.hasStride = part.GetStride(view.stride);
+    view.index = (std::numeric_limits<std::uint32_t>::max)();
     return view;
 }
+
 [[nodiscard]] StereoParts stereoParts(const Pylon::CPylonDataContainer& container)
 {
     StereoParts parts;
@@ -88,53 +86,6 @@ struct ImageEvidenceContext
         std::min<std::uint64_t>(value, (std::numeric_limits<std::uint32_t>::max)()));
 }
 
-[[nodiscard]] std::uint64_t imageRequiredBytes(
-    const std::uint64_t effectiveStride,
-    const std::uint64_t minimumRowBytes,
-    const std::uint32_t height) noexcept
-{
-    const std::uint64_t stride = std::max(effectiveStride, minimumRowBytes);
-    return stride != 0U && height != 0U
-        && height <= (std::numeric_limits<std::uint64_t>::max)() / stride
-        ? stride * height : 0U;
-}
-
-[[nodiscard]] std::optional<PylonImageRejection::Reason> imageRejectionReason(
-    const GraphicsImageFailure failure) noexcept
-{
-    using Reason = PylonImageRejection::Reason;
-    switch (failure)
-    {
-    case GraphicsImageFailure::MissingBytes: return Reason::MissingBytes;
-    case GraphicsImageFailure::InvalidDimensions: return Reason::InvalidDimensions;
-    case GraphicsImageFailure::UnsupportedFormat: return Reason::UnsupportedFormat;
-    case GraphicsImageFailure::InvalidStride: return Reason::InvalidStride;
-    case GraphicsImageFailure::StrideBelowMinimum: return Reason::StrideBelowMinimum;
-    case GraphicsImageFailure::ExtentOverflow: return Reason::ExtentOverflow;
-    case GraphicsImageFailure::TruncatedBytes: return Reason::TruncatedBytes;
-    case GraphicsImageFailure::OddWidth: return Reason::OddWidth;
-    case GraphicsImageFailure::UnsupportedConversion: return Reason::UnsupportedConversion;
-    case GraphicsImageFailure::StorageRefused: return Reason::StorageRefused;
-    case GraphicsImageFailure::None:
-    case GraphicsImageFailure::ExcessBytes: return std::nullopt;
-    }
-    return std::nullopt;
-}
-
-[[nodiscard]] PylonImageRejection::Conversion writerConversion(
-    const GraphicsImageWriterOperation operation) noexcept
-{
-    using Conversion = PylonImageRejection::Conversion;
-    switch (operation)
-    {
-    case GraphicsImageWriterOperation::SwapByteOrder: return Conversion::SwapByteOrder;
-    case GraphicsImageWriterOperation::Copy:
-    case GraphicsImageWriterOperation::ShiftMono16:
-    case GraphicsImageWriterOperation::NarrowMono16To8: return Conversion::Copy;
-    }
-    return Conversion::Copy;
-}
-
 /** Records the first observed 2D failure; later fallback failures never replace it. */
 void recordImageRejection(
     std::optional<PylonImageRejection>* rejection,
@@ -161,102 +112,20 @@ void recordImageRejection(
     *rejection = std::move(evidence);
 }
 
-struct PreparedPylonImage
+void applyCapture(GraphicsCaptureInfo& capture, const CameraCaptureFacts& facts)
 {
-    Pylon::CPylonImage convertedStorage;
-    GraphicsImageWriterSource writerSource;
-    GraphicsImageWriteLayout writeLayout;
-    ImageEvidenceContext evidenceContext;
-};
-
-void recordWriterFailure(
-    std::optional<PylonImageRejection>* rejection,
-    const ImageEvidenceContext& evidenceContext,
-    const GraphicsImageWriterSource& writerSource,
-    const GraphicsImageFailure failure)
-{
-    if (!rejection) return;
-    if (const auto reason = imageRejectionReason(failure))
-    {
-        const auto minimum = static_cast<std::uint64_t>(
-            GraphicsImageValidation::minimumRowBytes(writerSource.pixelFormat, writerSource.width));
-        const auto effective = writerSource.stride > 0
-            ? static_cast<std::uint64_t>(writerSource.stride) : minimum;
-        recordImageRejection(rejection, evidenceContext, *reason,
-            writerConversion(writerSource.operation), effective, minimum,
-            imageRequiredBytes(effective, minimum, evidenceContext.height));
-    }
+    if (facts.timestampTicks)
+        capture.time = {*facts.timestampTicks, 0U, GraphicsClock::Device};
 }
 
-[[nodiscard]] bool planPreparedImage(
-    PreparedPylonImage& prepared,
-    std::optional<PylonImageRejection>* rejection)
+void applyFrameId(GraphicsFrameBuilder& builder, const CameraCaptureFacts& facts)
 {
-    GraphicsImageFailure failure = GraphicsImageFailure::None;
-    const auto plan = planGraphicsImageWrite(prepared.writerSource, &failure);
-    if (!plan)
-    {
-        recordWriterFailure(rejection, prepared.evidenceContext, prepared.writerSource, failure);
-        return false;
-    }
-    prepared.writeLayout = plan.value();
-    return true;
+    if (facts.frameId) builder.metadata().frameId = std::to_string(*facts.frameId);
 }
 
-[[nodiscard]] GraphicsImage writeImage(
-    const int width,
-    const int height,
-    const int stride,
-    const int bitsPerPixel,
-    const GraphicsImagePixelFormat pixelFormat,
-    const int sourceFormat,
-    const void* source,
-    const std::size_t size,
-    const std::uint8_t declaredMonoSourceBits,
-    const std::uint64_t frameSequence,
-    GraphicsFrameBuilder& builder,
-    const GraphicsImageWriterOperation operation,
-    const ImageEvidenceContext& evidenceContext = {},
-    std::optional<PylonImageRejection>* rejection = nullptr)
+[[nodiscard]] bool isCancelled(const std::atomic<bool>* cancelled) noexcept
 {
-    GraphicsImageWriterSource writerSource;
-    writerSource.data = static_cast<const std::uint8_t*>(source);
-    writerSource.size = size;
-    writerSource.width = width;
-    writerSource.height = height;
-    writerSource.stride = stride;
-    writerSource.pixelFormat = pixelFormat;
-    writerSource.bitsPerPixel = bitsPerPixel;
-    writerSource.sourceFormat = sourceFormat;
-    writerSource.declaredMonoSourceBits = declaredMonoSourceBits;
-    writerSource.frameSequence = frameSequence;
-    writerSource.operation = operation;
-
-    // The one copy out of the SDK buffer. An empty storage result drops the frame.
-    // The failure code is read directly from the write that actually failed.
-    GraphicsImageFailure failure = GraphicsImageFailure::None;
-    GraphicsImage image = writeGraphicsImageWithFailure(
-        builder, writerSource, rejection ? &failure : nullptr);
-    if (!image.isValid())
-    {
-        recordWriterFailure(rejection, evidenceContext, writerSource, failure);
-    }
-    return image;
-}
-
-[[nodiscard]] std::optional<DeviceFrame> withCaptureMetadata(
-    std::optional<GraphicsFrame> payload,
-    const CameraCaptureFacts& capture)
-{
-    if (!payload) return std::nullopt;
-    DeviceFrame delivered;
-    delivered.payload = std::move(*payload);
-    const auto& dictionary = pylonFrameFieldDictionary();
-    delivered.frameFieldDictionary = dictionary;
-    if (!buildPylonFrameMetadata(capture, dictionary, &delivered.metadata)) {
-        delivered.metadata = {};
-    }
-    return delivered;
+    return cancelled && cancelled->load(std::memory_order_acquire);
 }
 
 [[nodiscard]] GraphicsImagePixelFormat graphicsPixelFormat(
@@ -332,217 +201,6 @@ void recordWriterFailure(
     default:
         return 0U;
     }
-}
-
-[[nodiscard]] bool prepareViaPylon(
-    const Pylon::CPylonImage& pylonImage,
-    const Pylon::EPixelType outputPixelType,
-    const GraphicsImagePixelFormat pixelFormat,
-    const int bitsPerPixel,
-    const std::uint8_t declaredMonoSourceBits,
-    const std::uint64_t frameSequence,
-    const ImageEvidenceContext& sourceContext,
-    PreparedPylonImage& prepared,
-    std::optional<PylonImageRejection>* rejection)
-{
-    Pylon::CImageFormatConverter converter;
-    converter.OutputBitAlignment = Pylon::OutputBitAlignment_MsbAligned;
-    converter.OutputPixelFormat = outputPixelType;
-    converter.Convert(prepared.convertedStorage, pylonImage);
-
-    prepared.evidenceContext = sourceContext;
-    if (rejection) prepared.evidenceContext.readableBytes = prepared.convertedStorage.GetImageSize();
-    int stride = 0;
-    if (!pylonStride(prepared.convertedStorage, stride))
-    {
-        recordImageRejection(rejection, prepared.evidenceContext, PylonImageRejection::Reason::InvalidStride);
-        return false;
-    }
-    if (prepared.convertedStorage.GetWidth() > static_cast<std::size_t>((std::numeric_limits<int>::max)())
-        || prepared.convertedStorage.GetHeight() > static_cast<std::size_t>((std::numeric_limits<int>::max)()))
-    {
-        recordImageRejection(rejection, prepared.evidenceContext, PylonImageRejection::Reason::InvalidDimensions);
-        return false;
-    }
-    const bool shiftMono16 = outputPixelType == Pylon::PixelType_Mono16
-        && declaredMonoSourceBits > 0U
-        && declaredMonoSourceBits < 16U;
-
-    prepared.writerSource = {};
-    prepared.writerSource.data = static_cast<const std::uint8_t*>(prepared.convertedStorage.GetBuffer());
-    prepared.writerSource.size = prepared.convertedStorage.GetImageSize();
-    prepared.writerSource.width = static_cast<int>(prepared.convertedStorage.GetWidth());
-    prepared.writerSource.height = static_cast<int>(prepared.convertedStorage.GetHeight());
-    prepared.writerSource.stride = stride;
-    prepared.writerSource.pixelFormat = pixelFormat;
-    prepared.writerSource.bitsPerPixel = bitsPerPixel;
-    prepared.writerSource.sourceFormat = static_cast<int>(pylonImage.GetPixelType());
-    prepared.writerSource.declaredMonoSourceBits = declaredMonoSourceBits;
-    prepared.writerSource.frameSequence = frameSequence;
-    prepared.writerSource.operation = shiftMono16
-        ? GraphicsImageWriterOperation::ShiftMono16
-        : GraphicsImageWriterOperation::Copy;
-    return planPreparedImage(prepared, rejection);
-}
-
-[[nodiscard]] std::optional<PreparedPylonImage> preparePylonImageSource(
-    const Pylon::CPylonImage& pylonImage,
-    const std::uint64_t frameSequence,
-    std::optional<PylonImageRejection>* rejection)
-{
-    ImageEvidenceContext context;
-    if (rejection) {
-        context.frameSequence = frameSequence;
-        context.pixelFormat = static_cast<std::uint64_t>(pylonImage.GetPixelType());
-        context.width = boundedExtent(pylonImage.GetWidth());
-        context.height = boundedExtent(pylonImage.GetHeight());
-        context.readableBytes = pylonImage.GetImageSize();
-    }
-
-    if (pylonImage.GetBuffer() == nullptr || pylonImage.GetImageSize() == 0U)
-    {
-        recordImageRejection(rejection, context, PylonImageRejection::Reason::MissingBytes);
-        return std::nullopt;
-    }
-    if (pylonImage.GetWidth() == 0 || pylonImage.GetHeight() == 0
-        || pylonImage.GetWidth() > static_cast<std::size_t>((std::numeric_limits<int>::max)())
-        || pylonImage.GetHeight() > static_cast<std::size_t>((std::numeric_limits<int>::max)()))
-    {
-        recordImageRejection(rejection, context, PylonImageRejection::Reason::InvalidDimensions);
-        return std::nullopt;
-    }
-
-    PreparedPylonImage prepared;
-    std::optional<PylonImageRejection> firstFailure;
-    std::optional<PylonImageRejection>* failureSink = rejection ? &firstFailure : nullptr;
-    int stride = 0;
-    if (pylonStride(pylonImage, stride, rejection ? &context.reportedStride : nullptr))
-    {
-        const auto pixelType = pylonImage.GetPixelType();
-        const auto pixelFormat = graphicsPixelFormat(pixelType);
-        const int bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(pixelFormat);
-        if (pixelFormat != GraphicsImagePixelFormat::Unknown && bitsPerPixel != 0)
-        {
-            prepared.evidenceContext = context;
-            prepared.writerSource.data = static_cast<const std::uint8_t*>(pylonImage.GetBuffer());
-            prepared.writerSource.size = pylonImage.GetImageSize();
-            prepared.writerSource.width = static_cast<int>(pylonImage.GetWidth());
-            prepared.writerSource.height = static_cast<int>(pylonImage.GetHeight());
-            prepared.writerSource.stride = stride;
-            prepared.writerSource.pixelFormat = pixelFormat;
-            prepared.writerSource.bitsPerPixel = bitsPerPixel;
-            prepared.writerSource.sourceFormat = static_cast<int>(pixelType);
-            prepared.writerSource.declaredMonoSourceBits = 0U;
-            prepared.writerSource.frameSequence = frameSequence;
-            prepared.writerSource.operation = GraphicsImageWriterOperation::Copy;
-            if (!planPreparedImage(prepared, rejection))
-            {
-                return std::nullopt;
-            }
-            return prepared;
-        }
-    }
-    else if (failureSink && !*failureSink)
-    {
-        recordImageRejection(failureSink, context, PylonImageRejection::Reason::InvalidStride);
-    }
-
-    const auto pixelType = pylonImage.GetPixelType();
-    if (shouldConvertToMono16(pixelType))
-    {
-        if (prepareViaPylon(
-                pylonImage,
-                Pylon::PixelType_Mono16,
-                GraphicsImagePixelFormat::Mono16,
-                16,
-                monoSourceBits(pixelType),
-                frameSequence,
-                context,
-                prepared,
-                failureSink))
-        {
-            return prepared;
-        }
-        if (rejection && !*rejection && firstFailure) *rejection = std::move(firstFailure);
-        return std::nullopt;
-    }
-
-    // Keep the conversion order. The first recorded writer rule wins; all thrown attempts report a failed conversion.
-    try {
-        if (prepareViaPylon(
-                pylonImage,
-                Pylon::PixelType_BGR8packed,
-                GraphicsImagePixelFormat::BGR24,
-                24,
-                0U,
-                frameSequence,
-                context,
-                prepared,
-                failureSink))
-        {
-            return prepared;
-        }
-    } catch (const Pylon::GenericException&) {
-    }
-    try {
-        if (prepareViaPylon(
-                pylonImage,
-                Pylon::PixelType_Mono16,
-                GraphicsImagePixelFormat::Mono16,
-                16,
-                0U,
-                frameSequence,
-                context,
-                prepared,
-                failureSink))
-        {
-            return prepared;
-        }
-    } catch (const Pylon::GenericException&) {
-    }
-    try {
-        if (prepareViaPylon(
-                pylonImage,
-                Pylon::PixelType_Mono8,
-                GraphicsImagePixelFormat::Mono8,
-                8,
-                0U,
-                frameSequence,
-                context,
-                prepared,
-                failureSink))
-        {
-            return prepared;
-        }
-    } catch (const Pylon::GenericException&) {
-    }
-    if (rejection && !*rejection)
-    {
-        if (firstFailure) *rejection = std::move(firstFailure);
-        else recordImageRejection(rejection, context, PylonImageRejection::Reason::UnsupportedConversion);
-    }
-    return std::nullopt;
-}
-
-[[nodiscard]] GraphicsImage pylonImageToGraphicsImage(
-    const Pylon::CPylonImage& pylonImage,
-    const std::uint64_t frameSequence,
-    GraphicsFrameBuilder& builder,
-    std::optional<PylonImageRejection>* rejection)
-{
-    auto prepared = preparePylonImageSource(pylonImage, frameSequence, rejection);
-    if (!prepared)
-    {
-        return {};
-    }
-    GraphicsImageFailure failure = GraphicsImageFailure::None;
-    GraphicsImage image = writeGraphicsImageWithFailure(
-        builder, prepared->writerSource, rejection ? &failure : nullptr);
-    if (!image.isValid())
-    {
-        recordWriterFailure(rejection, prepared->evidenceContext, prepared->writerSource, failure);
-    }
-    return image;
 }
 
 constexpr std::size_t kIntMax = static_cast<std::size_t>((std::numeric_limits<int>::max)());
@@ -633,14 +291,15 @@ void diagnoseStereoLayout(const StereoReport& report, const CameraStereoPartView
     }
 }
 
-/** One planned image part: its own declared extent, a valid GE stride, and its reserved layout. */
+/** One planned image part: its own declared extent, format and effective source stride. */
 struct StereoImagePlan
 {
     bool present = false;
     bool degenerate = false;
     int width = 0, height = 0;
     std::size_t stride = 0U;
-    GraphicsImageWriteLayout layout;
+    std::size_t rowBytes = 0U;
+    GraphicsImagePixelFormat format = GraphicsImagePixelFormat::Mono8;
 };
 
 /**
@@ -680,35 +339,13 @@ struct StereoImagePlan
     if (!rowBytes || rowBytes > kIntMax || static_cast<std::size_t>(plan.height) > kSizeMax / rowBytes) {
         report.add(part, Reason::SizeLimitExceeded); return plan;
     }
+    plan.format = format;
     plan.width = static_cast<int>(imageWidth);
+    plan.rowBytes = rowBytes;
     plan.stride = plan.degenerate ? rowBytes : stereoStride(part, rowBytes);
     if (!plan.degenerate) diagnoseStereoLayout(report, part, rowBytes, plan.stride, part.height);
-    GraphicsImageWriterSource source;
-    source.data = static_cast<const std::uint8_t*>(part.data);
-    source.width = plan.width; source.height = plan.height; source.pixelFormat = format;
-    source.stride = static_cast<int>(rowBytes); source.size = rowBytes * static_cast<std::size_t>(plan.height);
-    const auto layout = planGraphicsImageWrite(source);
-    if (!layout) { report.add(part, Reason::SizeLimitExceeded); return plan; }
-    plan.layout = layout.value();
     plan.present = true;
     return plan;
-}
-
-[[nodiscard]] GraphicsResult<GraphicsImage> writeStereoImage(
-    GraphicsFrameBuilder& builder, const CameraStereoPartView& part, const StereoImagePlan& plan,
-    const std::uint64_t frameSequence)
-{
-    auto reserved = builder.reserve<std::uint8_t>(plan.layout.bytes, plan.layout.alignment);
-    if (!reserved) return reserved.error();
-    auto region = std::move(reserved).value();
-    CameraAdapterDetail::copyPackedRows(region, plan.layout, part.data, part.bytes, plan.stride);
-    GraphicsImage image;
-    image.pixels = builder.seal(std::move(region));
-    image.width = plan.width; image.height = plan.height;
-    image.stride = plan.layout.strideBytes; image.pixelFormat = plan.layout.format;
-    image.bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(plan.layout.format);
-    image.sourceFormat = static_cast<int>(part.pixelType); image.frameSequence = frameSequence;
-    return image;
 }
 
 [[nodiscard]] std::size_t mappedIndex(const int targetX, const int targetY, const int targetWidth,
@@ -730,15 +367,12 @@ struct StereoRangePlan
     std::size_t count = 0U, stride = 0U;
     StereoImagePlan raw;
     bool intensity = false, rgb = false;
-    // One GE range block carries every channel, so a frame reserves a small, fixed number of regions.
-    std::size_t blockBytes = 0U, blockAlignment = 1U;
 };
 
 struct StereoPlan
 {
     StereoImagePlan image;
     StereoRangePlan range;
-    std::size_t bytes = 0U;
 };
 
 [[nodiscard]] bool depthCalibrated(const PylonScene3DProfile& profile) noexcept
@@ -805,26 +439,15 @@ struct StereoPlan
         plan.rgb = request.includePointCloudColors
             && (imageType == Pylon::PixelType_RGB8packed || imageType == Pylon::PixelType_RGBA8packed);
     }
-    GraphicsRangeFrameLayout layout;
-    layout.width = plan.width; layout.height = plan.height;
-    layout.channels.x = true; layout.channels.y = true; layout.channels.validMask = true;
-    layout.channels.intensity = plan.intensity; layout.channels.rgb = plan.rgb;
-    const auto block = planGraphicsRangeWrite(layout);
-    if (!block) {
-        report.add(part, Reason::SizeLimitExceeded);
-        plan.raw = planStereoImage(part, report, Reason::MissingRange, std::nullopt);
-        plan.kind = plan.raw.present ? StereoRangeKind::Raw : StereoRangeKind::None;
-        return plan;
-    }
-    plan.blockBytes = block.value().totalBytes; plan.blockAlignment = block.value().alignment;
     diagnoseStereoLayout(report, part, rowBytes, plan.stride, part.height);
     return plan;
 }
 
-/** Plans every selected part; the byte sum follows the order in which the build reserves. */
-[[nodiscard]] bool planStereo(const StereoParts& parts, const GraphicsFrameRequest& request,
-    const PylonScene3DProfile& profile, const bool ace, const StereoReport& report, StereoPlan& plan)
+/** Plans every selected part; the range part reports first and needs the intensity layout for its channels. */
+[[nodiscard]] StereoPlan planStereo(const StereoParts& parts, const GraphicsFrameRequest& request,
+    const PylonScene3DProfile& profile, const bool ace, const StereoReport& report)
 {
+    StereoPlan plan;
     const bool wantsImage = hasGraphicsFrameComponent(request.components, GraphicsFrameComponent::Image);
     const bool wantsRange = hasGraphicsFrameComponent(request.components, GraphicsFrameComponent::Range);
     const bool planIntensity = wantsImage
@@ -838,21 +461,8 @@ struct StereoPlan
     if (wantsRange) plan.range = planStereoRange(rangePart, request, profile, ace, intensity, parts.intensity, report);
     if (planIntensity)
         (void)planStereoImage(parts.intensity, report, StereoReport::Reason::MissingData, std::nullopt);
-    if (wantsImage && intensity.present) {
-        plan.image = intensity;
-        if (!appendAligned(plan.bytes, plan.image.layout.bytes, plan.image.layout.alignment)) return false;
-    }
-    const auto& range = plan.range;
-    switch (range.kind) {
-    case StereoRangeKind::None: break;
-    case StereoRangeKind::Raw:
-        if (!appendAligned(plan.bytes, range.raw.layout.bytes, range.raw.layout.alignment)) return false;
-        break;
-    default:
-        if (!appendAligned(plan.bytes, range.blockBytes, range.blockAlignment)) return false;
-        break;
-    }
-    return true;
+    if (wantsImage && intensity.present) plan.image = intensity;
+    return plan;
 }
 
 void fillIntensity(const CameraStereoPartView& part, const std::size_t stride, const int sourceWidth,
@@ -886,482 +496,53 @@ void fillRgb(const CameraStereoPartView& part, const std::size_t stride, const i
         }
 }
 
-[[nodiscard]] std::optional<GraphicsFrame> publishScene(GraphicsFrameBuilder& builder,
-    GraphicsFrameError* storageError, const std::atomic<bool>* cancelled)
+/** Adds one planned image part; samples are filled by the caller after every part was added. */
+[[nodiscard]] GraphicsFrameBuilder::Image addStereoImage(
+    GraphicsFrameBuilder& builder, const StereoImagePlan& plan, const CameraStereoPartView& part,
+    const char* id, const char* label, const CameraCaptureFacts& capture, const std::uint64_t frameSequence)
 {
-    if (cancelled && cancelled->load(std::memory_order_acquire)) {
-        if (storageError) *storageError = GraphicsFrameError::Disconnected;
-        return std::nullopt;
-    }
-    if (!builder.content().isValid()) return std::nullopt;
-    auto result = std::move(builder).publish();
-    if (!result)
-    {
-        if (storageError) *storageError = result.error();
-        std::fprintf(stderr, "Camera frame publication failed (error %u).\n",
-                     static_cast<unsigned>(result.error()));
-        return std::nullopt;
-    }
-    return std::move(result).value();
+    auto image = builder.addImage(id, {nullptr, plan.width, plan.height, plan.format}, label, "primary");
+    image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(plan.format);
+    image->sourceFormat = static_cast<int>(part.pixelType);
+    image->frameSequence = frameSequence;
+    applyCapture(image.capture(), capture);
+    return image;
 }
 
-/** Builds one frame from the planned parts, in the order the plan summed their reservations. */
-[[nodiscard]] std::optional<GraphicsFrame> buildStereoFrame(
-    const StereoParts& parts, const StereoPlan& plan, const PylonScene3DProfile& profile, const bool ace,
-    GraphicsFrameContext& context, GraphicsFrameError* storageError, const std::atomic<bool>* cancelled,
-    const std::uint64_t frameSequence)
+void fillStereoImage(GraphicsFrameBuilder::Image& image, const StereoImagePlan& plan,
+                     const CameraStereoPartView& part)
 {
-    GraphicsFrameBuilder builder(context);
-    auto& scene = builder.content();
-    scene.metadata.sourceName = ace ? "Basler Stereo ace" : "Basler Stereo mini";
-    // A reserve larger than the plan breaks the producer contract and is reported explicitly.
-    const auto refused = [&](const GraphicsFrameError error) -> std::optional<GraphicsFrame> {
-        if (storageError) *storageError = error == GraphicsFrameError::Capacity ? GraphicsFrameError::Allocation : error;
-        return std::nullopt;
-    };
-    if (plan.image.present) {
-        auto image = writeStereoImage(builder, parts.intensity, plan.image, frameSequence);
-        if (!image) return refused(image.error());
-        scene.addImage("image", std::move(image).value(), "Image", "primary");
-        scene.images.back().descriptor.registration = GraphicsImageRegistration::Unregistered;
-    }
-    const auto& range = plan.range;
-    const auto& part = ace ? parts.disparity : parts.range;
-    if (range.kind == StereoRangeKind::Raw) {
-        auto image = writeStereoImage(builder, part, range.raw, frameSequence);
-        if (!image) return refused(image.error());
-        scene.addImage("range-raw", std::move(image).value(), "Range", "primary");
-    } else if (range.kind != StereoRangeKind::None) {
-        const bool xyz = range.kind == StereoRangeKind::Xyz;
-        // The descriptor strings live in a per-thread frame, so a warm producer allocates nothing.
-        thread_local RangeFrame frame;
-        struct ReleaseSpans {
-            RangeFrame& value;
-            ~ReleaseSpans() {
-                value.xValues = {}; value.yValues = {}; value.zValues = {}; value.validMask = {};
-                value.intensity = {}; value.rgb = {};
-            }
-        } releaseSpans{frame};
-        const auto describe = [](MeasurementFieldDescriptor& field, const char* id, const char* name,
-                                 const char* unit, const MeasurementValueDomain domain, const std::uint8_t bits) {
-            field.id.assign(id); field.displayName.assign(name); field.unitSymbol.assign(unit);
-            field.domain = domain; field.sampleKind = MeasurementSampleKind::GridSample; field.bitsPerSample = bits;
-        };
-        frame.width = range.width; frame.height = range.height;
-        frame.lengthUnit = GraphicsLengthUnit::Millimeter;
-        if (xyz) describe(frame.rangeField, "basler.xyz.z-coordinate", "Z coordinate", "mm",
-                          MeasurementValueDomain::Calibrated, 32U);
-        else describe(frame.rangeField, ace ? "basler.stereo-ace.depth" : "basler.depth", "Depth", "mm",
-                      MeasurementValueDomain::Calibrated, 16U);
-        describe(frame.intensityField, ace ? "basler.stereo-ace.intensity" : "basler.intensity", "Intensity", "",
-                 MeasurementValueDomain::Native, 0U);
-        frame.sensorType.assign(ace ? "Basler Stereo ace" : "Basler Stereo mini");
-        frame.xyCoordinateMode = RangeFrameXYCoordinateMode::ExplicitXY;
-        frame.intensityBits = 0U;
-        GraphicsRangeFrameLayout layout;
-        layout.width = range.width; layout.height = range.height;
-        layout.channels.x = true; layout.channels.y = true; layout.channels.validMask = true;
-        layout.channels.intensity = range.intensity; layout.channels.rgb = range.rgb;
-        GraphicsRangeFrameWriter writer(builder, layout);
-        if (!writer.isValid()) return refused(GraphicsFrameError::Allocation);
-        const float nan = std::numeric_limits<float>::quiet_NaN();
-        float* const xv = writer.xData(); float* const yv = writer.yData(); float* const zv = writer.zData();
-        std::uint8_t* const mv = writer.validMaskData();
-        const auto width = static_cast<std::size_t>(range.width);
-        for (std::size_t y = 0; y < static_cast<std::size_t>(range.height); ++y)
-            for (std::size_t x = 0; x < width; ++x) {
-                const auto index = y * width + x;
-                if (xyz) {
-                    const auto point = stereoSample<Coord3DPoint>(part, range.stride, x, y);
-                    xv[index] = point.x; yv[index] = point.y; zv[index] = point.z;
-                    mv[index] = std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z)
-                        && point.z > 0.0F ? 1U : 0U;
-                    continue;
-                }
-                const auto raw = stereoSample<std::uint16_t>(part, range.stride, x, y);
-                const double scaled = static_cast<double>(raw) * profile.coordinateScale + profile.coordinateOffset;
-                const double depth = range.kind == StereoRangeKind::Disparity
-                    ? 1000.0 * profile.baseline * profile.focalLength / scaled : scaled;
-                if (raw == 0U || scaled <= 0.0 || !std::isfinite(depth) || depth <= 0.0) {
-                    xv[index] = nan; yv[index] = nan; zv[index] = nan; mv[index] = 0U;
-                    continue;
-                }
-                const float z = static_cast<float>(depth);
-                xv[index] = static_cast<float>((static_cast<double>(x) - profile.principalPointU) * z / profile.focalLength);
-                yv[index] = static_cast<float>((static_cast<double>(y) - profile.principalPointV) * z / profile.focalLength);
-                zv[index] = z; mv[index] = 1U;
-            }
-        const auto& intensityPart = parts.intensity;
-        const auto sourceWidth = static_cast<int>(intensityPart.width);
-        const auto sourceHeight = static_cast<int>(intensityPart.height);
-        const auto intensityStride = stereoStride(intensityPart,
-            intensityPart.width * stereoElementBytes(intensityPart.pixelType));
-        if (range.intensity) {
-            fillIntensity(intensityPart, intensityStride, sourceWidth, sourceHeight,
-                          range.width, range.height, writer.intensityData());
-            frame.intensityBits = intensityPart.pixelType == Pylon::PixelType_Mono8 ? 8U : 16U;
-            frame.intensityField.bitsPerSample = frame.intensityBits;
-        }
-        if (range.rgb)
-            fillRgb(intensityPart, intensityStride, sourceWidth, sourceHeight,
-                    range.width, range.height, writer.rgbData());
-        const RangeFrame taken = writer.takeFrame();
-        frame.xValues = taken.xValues; frame.yValues = taken.yValues; frame.zValues = taken.zValues;
-        frame.validMask = taken.validMask; frame.intensity = taken.intensity; frame.rgb = taken.rgb;
-        if (frame.isValid()) {
-            scene.addRange("range", frame, "Range", "primary");
-            if (!ace) {
-                InitialView3D view;
-                view.lookDirection = {0.0, 0.0, 1.0};
-                view.viewUp = {0.0, -1.0, 0.0};
-                view.parallelProjection = false;
-                view.distanceScale = 1.15;
-                scene.ranges.back().initialView = view;
-            }
-            if (profile.colorRegisteredToRange && plan.image.present && !scene.images.empty()) {
-                auto& descriptor = scene.images.front().descriptor;
-                descriptor.registeredResourceId = scene.ranges.front().descriptor.id;
-                descriptor.registration = GraphicsImageRegistration::RegisteredToRange;
-            }
-        }
-    }
-    return publishScene(builder, storageError, cancelled);
+    std::uint8_t* const destination = image.data();
+    if (!destination) return;
+    CameraAdapterDetail::copyPackedRows(destination, plan.rowBytes,
+        static_cast<std::size_t>(plan.height), part.data, part.bytes, plan.stride);
 }
-
 
 } // namespace
 
-GraphicsImage PylonGraphicsFrameAdapter::convertGraphicsImage(
-    const Pylon::CPylonImage& image,
+bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
+    const CameraStereoPartView& part,
     GraphicsFrameBuilder& builder,
-    const std::uint64_t frameSequence,
-    std::optional<PylonImageRejection>* rejection) const
-{
-    return pylonImageToGraphicsImage(image, frameSequence, builder, rejection);
-}
-
-std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertGraphicsImageFrame(
-    const Pylon::CPylonImage& image,
-    GraphicsFrameContextSource& contextSource,
-    const std::uint64_t frameSequence,
+    const CameraCaptureFacts& capture,
+    std::uint64_t frameSequence,
     std::optional<PylonImageRejection>* rejection,
-    GraphicsFrameError* storageError,
     const std::atomic<bool>* cancelled) const
 {
-    // Whatever the converter cannot take is fitted from the SDK bytes as they are.
-    const auto asView = [&]() {
-        CameraStereoPartView part;
-        part.data = image.GetBuffer(); part.bytes = image.GetImageSize();
-        part.width = image.GetWidth(); part.height = image.GetHeight();
-        part.pixelType = image.GetPixelType(); part.valid = true;
-        part.hasStride = image.GetStride(part.stride);
-        return convertImageViewFrame(part, contextSource, frameSequence, rejection, storageError, cancelled);
-    };
-    const auto directFormat = graphicsPixelFormat(image.GetPixelType());
-    if (directFormat != GraphicsImagePixelFormat::Unknown
-        || (!shouldConvertToMono16(image.GetPixelType())
-            && image.GetPixelType() != Pylon::PixelType_RGB8planar)) {
-        return asView();
-    }
-    PreparedPylonImage preparedValue;
-    auto* prepared = &preparedValue;
-    auto& source = prepared->writerSource;
-    auto& evidence = prepared->evidenceContext;
-    evidence.frameSequence = frameSequence;
-    evidence.pixelFormat = static_cast<std::uint64_t>(image.GetPixelType());
-    evidence.width = boundedExtent(image.GetWidth());
-    evidence.height = boundedExtent(image.GetHeight());
-    evidence.readableBytes = image.GetImageSize();
-    if (!image.GetBuffer() || image.GetImageSize() == 0U || image.GetWidth() == 0U
-        || image.GetHeight() == 0U
-        || image.GetWidth() >= static_cast<std::size_t>((std::numeric_limits<int>::max)())
-        || image.GetHeight() >= static_cast<std::size_t>((std::numeric_limits<int>::max)()))
-    {
-        return asView();
-    }
-    source.data = static_cast<const std::uint8_t*>(image.GetBuffer());
-    source.size = image.GetImageSize();
-    source.width = static_cast<int>(image.GetWidth());
-    source.height = static_cast<int>(image.GetHeight());
-    source.sourceFormat = static_cast<int>(image.GetPixelType());
-    source.frameSequence = frameSequence;
-    source.pixelFormat = graphicsPixelFormat(image.GetPixelType());
-    source.bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(source.pixelFormat);
-    int stride = 0;
-    const bool hasStride = pylonStride(image, stride, &evidence.reportedStride);
-    bool direct = hasStride && source.pixelFormat != GraphicsImagePixelFormat::Unknown && source.bitsPerPixel != 0;
-    bool repaired = false;
-    std::size_t inputStride = hasStride && stride > 0 ? static_cast<std::size_t>(stride) : 0U;
-    const auto inputBytes = image.GetImageSize();
-    Pylon::CImageFormatConverter converter;
-    if (!direct && !Pylon::CImageFormatConverter::IsSupportedInputFormat(image.GetPixelType())) {
-        source.pixelFormat = GraphicsImagePixelFormat::Mono8;
-        source.bitsPerPixel = 8;
-        direct = true;
-        repaired = true;
-        recordImageRejection(rejection, evidence, PylonImageRejection::Reason::UnsupportedFormat);
-    }
-    if (direct)
-    {
-        source.stride = stride;
-        if (!planPreparedImage(*prepared, nullptr)) {
-            const auto rowBytes = GraphicsImageValidation::minimumRowBytes(source.pixelFormat, source.width);
-            if (!rowBytes || rowBytes > static_cast<std::size_t>((std::numeric_limits<int>::max)())
-                || static_cast<std::size_t>(source.height) > (std::numeric_limits<std::size_t>::max)() / rowBytes) {
-                if (storageError) *storageError = GraphicsFrameError::Capacity;
-                return std::nullopt;
-            }
-            if (!inputStride) inputStride = rowBytes;
-            source.stride = static_cast<int>(rowBytes);
-            source.size = rowBytes * static_cast<std::size_t>(source.height);
-            repaired = true;
-            recordImageRejection(rejection, evidence,
-                inputStride != 0U && static_cast<std::size_t>(source.height) > inputBytes / inputStride
-                    ? PylonImageRejection::Reason::TruncatedBytes : PylonImageRejection::Reason::InvalidStride);
-        }
-    }
-    else
-    {
-        const bool mono = shouldConvertToMono16(image.GetPixelType());
-        converter.OutputBitAlignment = Pylon::OutputBitAlignment_MsbAligned;
-        converter.OutputPixelFormat = mono ? Pylon::PixelType_Mono16 : Pylon::PixelType_BGR8packed;
-        source.pixelFormat = mono ? GraphicsImagePixelFormat::Mono16 : GraphicsImagePixelFormat::BGR24;
-        source.bitsPerPixel = mono ? 16 : 24;
-        source.declaredMonoSourceBits = mono ? monoSourceBits(image.GetPixelType()) : 0U;
-        source.size = converter.GetBufferSizeForConversion(image);
-        if (source.size % image.GetHeight() != 0U
-            || source.size / image.GetHeight() > static_cast<std::size_t>((std::numeric_limits<int>::max)()))
-        {
-            recordImageRejection(rejection, evidence, PylonImageRejection::Reason::InvalidStride);
-            return asView();
-        }
-        source.stride = static_cast<int>(source.size / image.GetHeight());
-    }
-    if (!planPreparedImage(*prepared, rejection)) return asView();
-
-    std::size_t sampleBytes = 0U;
-    if (!appendAligned(sampleBytes, prepared->writeLayout.bytes, prepared->writeLayout.alignment))
-    {
-        if (storageError) *storageError = GraphicsFrameError::Capacity;
-        recordWriterFailure(rejection, prepared->evidenceContext, prepared->writerSource,
-            GraphicsImageFailure::ExtentOverflow);
-        return std::nullopt;
-    }
-
-    if (cancelled && cancelled->load(std::memory_order_acquire))
-    {
-        if (storageError) *storageError = GraphicsFrameError::Disconnected;
-        return std::nullopt;
-    }
-
-    auto contextResult = contextSource.beginFrame(sampleBytes);
-    if (!contextResult)
-    {
-        const GraphicsFrameError err = contextResult.error();
-        if (storageError) *storageError = err;
-        recordWriterFailure(rejection, prepared->evidenceContext, prepared->writerSource,
-            err == GraphicsFrameError::Capacity
-                ? GraphicsImageFailure::ExtentOverflow
-                : GraphicsImageFailure::StorageRefused);
-        return std::nullopt;
-    }
-
-    if (cancelled && cancelled->load(std::memory_order_acquire))
-    {
-        if (storageError) *storageError = GraphicsFrameError::Disconnected;
-        return std::nullopt;
-    }
-
-    GraphicsFrameBuilder builder(contextResult.value());
-    GraphicsImageFailure failure = GraphicsImageFailure::None;
-    GraphicsImage graphicsImage;
-    if (direct && !repaired)
-    {
-        graphicsImage = writeGraphicsImageWithFailure(builder, source, &failure);
-    }
-    else if (direct)
-    {
-        auto reserved = builder.reserve<std::uint8_t>(prepared->writeLayout.bytes, prepared->writeLayout.alignment);
-        if (!reserved) { if (storageError) *storageError = reserved.error(); return std::nullopt; }
-        auto region = std::move(reserved).value();
-        std::memset(region.data(), 0, region.size());
-        const auto rowBytes = static_cast<std::size_t>(source.stride);
-        for (std::size_t row = 0; row < static_cast<std::size_t>(source.height); ++row) {
-            if (inputStride && row > (std::numeric_limits<std::size_t>::max)() / inputStride) break;
-            const auto offset = row * inputStride;
-            if (offset >= inputBytes) break;
-            const auto available = (std::min)({rowBytes, inputStride, inputBytes - offset});
-            std::memcpy(region.data() + row * rowBytes, source.data + offset, available);
-        }
-        graphicsImage.pixels = builder.seal(std::move(region));
-        graphicsImage.width = source.width; graphicsImage.height = source.height;
-        graphicsImage.stride = source.stride; graphicsImage.bitsPerPixel = source.bitsPerPixel;
-        graphicsImage.sourceFormat = source.sourceFormat; graphicsImage.pixelFormat = source.pixelFormat;
-        graphicsImage.bitAlignment = source.bitAlignment; graphicsImage.frameSequence = frameSequence;
-    }
-    else
-    {
-        auto reserved = builder.reserve<std::uint8_t>(prepared->writeLayout.bytes, prepared->writeLayout.alignment);
-        if (!reserved)
-        {
-            if (storageError) *storageError = reserved.error();
-            recordWriterFailure(rejection, evidence, source, GraphicsImageFailure::StorageRefused);
-            return std::nullopt;
-        }
-        auto region = std::move(reserved).value();
-        std::memset(region.data(), 0, region.size());
-        try {
-            converter.Convert(region.data(), region.size(), image);
-        } catch (const Pylon::GenericException&) {
-            // The conversion failed; the zero-filled image is published and the failure is counted.
-            recordImageRejection(rejection, evidence, PylonImageRejection::Reason::UnsupportedConversion);
-        }
-        if (source.declaredMonoSourceBits > 0U && source.declaredMonoSourceBits < 16U)
-        {
-            const int shift = 16 - source.declaredMonoSourceBits;
-            for (std::size_t offset = 0; offset + 1U < region.size(); offset += 2U)
-            {
-                std::uint16_t value;
-                std::memcpy(&value, region.data() + offset, sizeof(value));
-                value = static_cast<std::uint16_t>(value >> shift);
-                std::memcpy(region.data() + offset, &value, sizeof(value));
-            }
-        }
-        graphicsImage.pixels = builder.seal(std::move(region));
-        graphicsImage.width = source.width;
-        graphicsImage.height = source.height;
-        graphicsImage.stride = source.stride;
-        graphicsImage.bitsPerPixel = source.bitsPerPixel;
-        graphicsImage.declaredMonoSourceBits = source.declaredMonoSourceBits;
-        graphicsImage.sourceFormat = source.sourceFormat;
-        graphicsImage.pixelFormat = source.pixelFormat;
-        graphicsImage.bitAlignment = source.bitAlignment;
-        graphicsImage.frameSequence = frameSequence;
-    }
-    if (!graphicsImage.isValid())
-    {
-        if (storageError && failure == GraphicsImageFailure::StorageRefused)
-        {
-            *storageError = GraphicsFrameError::Allocation;
-        }
-        recordWriterFailure(rejection, prepared->evidenceContext, prepared->writerSource, failure);
-        return std::nullopt;
-    }
-
-    if (cancelled && cancelled->load(std::memory_order_acquire))
-    {
-        if (storageError) *storageError = GraphicsFrameError::Disconnected;
-        return std::nullopt;
-    }
-
-    builder.addImage("image", std::move(graphicsImage), "Image");
-    auto published = std::move(builder).publish();
-    if (!published)
-    {
-        if (storageError) *storageError = published.error();
-        recordWriterFailure(rejection, prepared->evidenceContext, prepared->writerSource,
-            GraphicsImageFailure::StorageRefused);
-        return std::nullopt;
-    }
-    return std::move(published).value();
-}
-
-std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertGraphicsFrame(
-    const Pylon::CPylonDataContainer& container,
-    const GraphicsFrameRequest& request,
-    const PylonScene3DProfile& profile,
-    const std::uint64_t frameSequence,
-    std::optional<PylonImageRejection>* imageRejection,
-    std::optional<PylonRangeRejection>* rangeRejection,
-    GraphicsFrameContextSource* contextSource, GraphicsFrameError* storageError,
-    const std::atomic<bool>* cancelled, PylonFrameAnomalies* anomalies) const
-{
-    std::optional<GraphicsFrame> result;
-    switch (profile.family)
-    {
-    case PylonScene3DProfile::DeviceFamily::Blaze:
-        if (!contextSource) { if (storageError) *storageError = GraphicsFrameError::Disconnected; break; }
-        result = _blazeAdapter.convertGraphicsFrame(
-            container, request, *contextSource, frameSequence, rangeRejection, storageError, cancelled, anomalies);
-        break;
-    case PylonScene3DProfile::DeviceFamily::StereoMini:
-    case PylonScene3DProfile::DeviceFamily::StereoAce:
-        if (!contextSource) { if (storageError) *storageError = GraphicsFrameError::Disconnected; break; }
-        result = convertStereoParts(stereoParts(container), request, profile, *contextSource,
-                                    frameSequence, rangeRejection, storageError, cancelled, anomalies);
-        break;
-    case PylonScene3DProfile::DeviceFamily::Image2D:
-        break;
-    }
-
-    const auto partCount = boundedExtent(container.GetDataComponentCount());
-    const auto annotate = [&](PylonRangeRejection& evidence) {
-        evidence.frameRetained = result.has_value();
-        evidence.imageRetained = result && result->hasImage();
-        evidence.rangeRetained = result && result->hasRangeFrame();
-        evidence.partCount = partCount;
-    };
-    if (rangeRejection && *rangeRejection) annotate(**rangeRejection);
-    if (anomalies)
-        for (std::size_t i = 0; i < anomalies->count; ++i) annotate(anomalies->entries[i]);
-    return result;
-}
-
-std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertStereoParts(
-    const CameraStereoParts& parts, const GraphicsFrameRequest& request,
-    const PylonScene3DProfile& profile, GraphicsFrameContextSource& contextSource,
-    const std::uint64_t frameSequence, std::optional<PylonRangeRejection>* rangeRejection,
-    GraphicsFrameError* storageError, const std::atomic<bool>* cancelled,
-    PylonFrameAnomalies* anomalies) const
-{
-    const bool ace = profile.family == PylonScene3DProfile::DeviceFamily::StereoAce;
-    if (!ace && profile.family != PylonScene3DProfile::DeviceFamily::StereoMini) {
-        if (storageError) *storageError = GraphicsFrameError::InvalidInput;
-        return std::nullopt;
-    }
-    StereoReport report;
-    report.first = rangeRejection; report.list = anomalies; report.sequence = frameSequence;
-    StereoPlan plan;
-    if (!planStereo(parts, request, profile, ace, report, plan)) {
-        if (storageError) *storageError = GraphicsFrameError::Capacity;
-        return std::nullopt;
-    }
-    // Nothing is published only when every selected part is empty.
-    if (plan.bytes == 0U) { if (storageError) *storageError = GraphicsFrameError::InvalidInput; return std::nullopt; }
-    if (cancelled && cancelled->load(std::memory_order_acquire)) {
-        if (storageError) *storageError = GraphicsFrameError::Disconnected;
-        return std::nullopt;
-    }
-    auto context = contextSource.beginFrame(plan.bytes);
-    if (!context) { if (storageError) *storageError = context.error(); return std::nullopt; }
-    if (cancelled && cancelled->load(std::memory_order_acquire)) {
-        if (storageError) *storageError = GraphicsFrameError::Disconnected;
-        return std::nullopt;
-    }
-    return buildStereoFrame(parts, plan, profile, ace, context.value(), storageError, cancelled, frameSequence);
-}
-
-std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertImageViewFrame(
-    const CameraStereoPartView& part, GraphicsFrameContextSource& contextSource,
-    std::uint64_t sequence, std::optional<PylonImageRejection>* rejection,
-    GraphicsFrameError* storageError, const std::atomic<bool>* cancelled) const
-{
     ImageEvidenceContext evidence;
-    evidence.frameSequence = sequence; evidence.width = boundedExtent(part.width);
+    evidence.frameSequence = frameSequence; evidence.width = boundedExtent(part.width);
     evidence.height = boundedExtent(part.height); evidence.readableBytes = part.bytes;
     evidence.pixelFormat = static_cast<std::uint64_t>(part.pixelType); evidence.reportedStride = part.stride;
     if (!part.data || !part.bytes) {
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::MissingBytes);
-        return std::nullopt;
+        return false;
     }
-    const auto intMax = static_cast<std::size_t>((std::numeric_limits<int>::max)());
+    const auto intMax = kIntMax;
     std::size_t imageWidth = part.width, imageHeight = part.height;
     const bool degenerate = !part.width || !part.height || part.width > intMax || part.height > intMax;
     if (degenerate) {
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::InvalidDimensions);
         if (part.bytes > intMax) {
-            if (storageError) *storageError = GraphicsFrameError::Capacity;
-            return std::nullopt;
+            return false;
         }
         imageWidth = part.bytes; imageHeight = 1U;
     }
@@ -1397,92 +578,419 @@ std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertImageViewFrame(
         }
         }
     }
-    // Non-packed pylon Bayer10/12 stores each sample in a 16-bit little-endian word.
+    // Non-packed pylon Bayer10/12 stores each sample in a 16-bit little-endian word, wider than
+    // the packed row the builder plans for the CFA format. Reserve that row width first and place
+    // the image in the reserved memory, which keeps its stride.
     const auto rowBytes = wordAlignedBayer ? 2U * imageWidth
         : GraphicsImageValidation::minimumRowBytes(format, static_cast<int>(imageWidth));
-    if (!rowBytes || rowBytes > intMax || imageHeight > (std::numeric_limits<std::size_t>::max)() / rowBytes) {
-        if (storageError) *storageError = GraphicsFrameError::Capacity;
-        return std::nullopt;
+    if (!rowBytes || rowBytes > intMax || imageHeight > kSizeMax / rowBytes) {
+        return false;
     }
     std::size_t inputStride = part.hasStride ? part.stride : rowBytes;
-    if (!part.hasStride && part.padding <= (std::numeric_limits<std::size_t>::max)() - rowBytes)
+    if (!part.hasStride && part.padding <= kSizeMax - rowBytes)
         inputStride += part.padding;
     if (degenerate || inputStride == 0U) inputStride = rowBytes;
     if (!degenerate && inputStride < rowBytes)
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::InvalidStride);
     else if (!degenerate && inputStride && imageHeight > part.bytes / inputStride)
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::TruncatedBytes);
-    GraphicsImageWriterSource layout;
-    layout.data = static_cast<const std::uint8_t*>(part.data); layout.size = rowBytes * imageHeight;
-    layout.width = static_cast<int>(imageWidth); layout.height = static_cast<int>(imageHeight);
-    layout.stride = static_cast<int>(rowBytes); layout.pixelFormat = format;
-    layout.bitsPerPixel = wordAlignedBayer ? 16 : GraphicsImageValidation::packedBitsPerPixel(format);
-    if (wordAlignedBayer) layout.bitAlignment = GraphicsImageBitAlignment::LeastSignificant;
-    layout.sourceFormat = static_cast<int>(part.pixelType); layout.frameSequence = sequence;
-    auto plan = planGraphicsImageWrite(layout);
-    if (!plan) { if (storageError) *storageError = plan.error(); return std::nullopt; }
-    if (cancelled && cancelled->load(std::memory_order_acquire)) {
-        if (storageError) *storageError = GraphicsFrameError::Disconnected; return std::nullopt;
+    if (isCancelled(cancelled)) return false;
+    applyFrameId(builder, capture);
+    if (wordAlignedBayer) {
+        const auto destinationBytes = rowBytes * imageHeight;
+        std::uint8_t* const destination = builder.reserve(destinationBytes);
+        if (!destination) {
+            recordImageRejection(rejection, evidence, PylonImageRejection::Reason::StorageRefused,
+                PylonImageRejection::Conversion::Copy, rowBytes, rowBytes, destinationBytes);
+            return false;
+        }
+        CameraAdapterDetail::copyPackedRows(destination, rowBytes, imageHeight, part.data, part.bytes, inputStride);
+        GraphicsImageSource source;
+        source.data = destination;
+        source.width = static_cast<int>(imageWidth); source.height = static_cast<int>(imageHeight);
+        source.format = format; source.stride = static_cast<int>(rowBytes);
+        auto image = builder.addImage("image", source, "Image");
+        image->bitsPerPixel = 16;
+        image->bitAlignment = GraphicsImageBitAlignment::LeastSignificant;
+        image->sourceFormat = static_cast<int>(part.pixelType);
+        image->frameSequence = frameSequence;
+        applyCapture(image.capture(), capture);
+        return !isCancelled(cancelled);
     }
-    auto context = contextSource.beginFrame(plan.value().bytes);
-    if (!context) {
-        if (storageError) *storageError = context.error();
-        if (context.error() == GraphicsFrameError::ClassRefused || context.error() == GraphicsFrameError::Capacity)
-            recordImageRejection(rejection, evidence, PylonImageRejection::Reason::StorageRefused);
-        return std::nullopt;
+    auto image = builder.addImage("image",
+        {nullptr, static_cast<int>(imageWidth), static_cast<int>(imageHeight), format}, "Image");
+    image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(format);
+    image->sourceFormat = static_cast<int>(part.pixelType);
+    image->frameSequence = frameSequence;
+    applyCapture(image.capture(), capture);
+    std::uint8_t* const destination = image.data();
+    if (!destination) {
+        recordImageRejection(rejection, evidence, PylonImageRejection::Reason::StorageRefused,
+            PylonImageRejection::Conversion::Copy, rowBytes, rowBytes, rowBytes * imageHeight);
+        return false;
     }
-    if (cancelled && cancelled->load(std::memory_order_acquire)) {
-        if (storageError) *storageError = GraphicsFrameError::Disconnected; return std::nullopt;
-    }
-    GraphicsFrameBuilder builder(context.value());
-    auto reserved = builder.reserve<std::uint8_t>(plan.value().bytes, plan.value().alignment);
-    if (!reserved) { if (storageError) *storageError = reserved.error(); return std::nullopt; }
-    auto region = std::move(reserved).value();
-    CameraAdapterDetail::copyPackedRows(region, plan.value(), part.data, part.bytes, inputStride);
-    GraphicsImage output;
-    output.pixels = builder.seal(std::move(region)); output.width = layout.width; output.height = layout.height;
-    output.stride = layout.stride; output.pixelFormat = format; output.bitsPerPixel = layout.bitsPerPixel;
-    output.bitAlignment = layout.bitAlignment;
-    output.sourceFormat = layout.sourceFormat; output.frameSequence = sequence;
-    if (cancelled && cancelled->load(std::memory_order_acquire)) {
-        if (storageError) *storageError = GraphicsFrameError::Disconnected; return std::nullopt;
-    }
-    builder.addImage("image", std::move(output), "Image");
-    auto result = std::move(builder).publish();
-    if (!result) { if (storageError) *storageError = result.error(); return std::nullopt; }
-    return std::move(result).value();
+    CameraAdapterDetail::copyPackedRows(destination, static_cast<std::size_t>(image->stride),
+        imageHeight, part.data, part.bytes, inputStride);
+    return !isCancelled(cancelled);
 }
 
-std::optional<DeviceFrame> PylonGraphicsFrameAdapter::convertGraphicsDeviceFrame(
-    const Pylon::CPylonDataContainer& container,
+bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
+    const Pylon::CPylonImage& image,
+    GraphicsFrameBuilder& builder,
     const CameraCaptureFacts& capture,
+    std::uint64_t frameSequence,
+    std::optional<PylonImageRejection>* rejection,
+    const std::atomic<bool>* cancelled) const
+{
+    const auto asView = [&]() {
+        CameraStereoPartView part;
+        part.data = image.GetBuffer(); part.bytes = image.GetImageSize();
+        part.width = image.GetWidth(); part.height = image.GetHeight();
+        part.pixelType = image.GetPixelType(); part.valid = true;
+        part.hasStride = image.GetStride(part.stride);
+        return convertImageViewToBuilder(part, builder, capture, frameSequence, rejection, cancelled);
+    };
+    const auto directFormat = graphicsPixelFormat(image.GetPixelType());
+    if (directFormat != GraphicsImagePixelFormat::Unknown
+        || (!shouldConvertToMono16(image.GetPixelType())
+            && image.GetPixelType() != Pylon::PixelType_RGB8planar)) {
+        return asView();
+    }
+    ImageEvidenceContext evidence;
+    evidence.frameSequence = frameSequence;
+    evidence.pixelFormat = static_cast<std::uint64_t>(image.GetPixelType());
+    evidence.width = boundedExtent(image.GetWidth());
+    evidence.height = boundedExtent(image.GetHeight());
+    evidence.readableBytes = image.GetImageSize();
+    int reportedStride = 0;
+    (void)pylonStride(image, reportedStride, rejection ? &evidence.reportedStride : nullptr);
+    if (!image.GetBuffer() || image.GetImageSize() == 0U || image.GetWidth() == 0U
+        || image.GetHeight() == 0U
+        || image.GetWidth() >= kIntMax
+        || image.GetHeight() >= kIntMax)
+    {
+        return asView();
+    }
+    if (!Pylon::CImageFormatConverter::IsSupportedInputFormat(image.GetPixelType())) {
+        recordImageRejection(rejection, evidence, PylonImageRejection::Reason::UnsupportedFormat);
+        return asView();
+    }
+    const bool mono = shouldConvertToMono16(image.GetPixelType());
+    const auto outputFormat = mono ? GraphicsImagePixelFormat::Mono16 : GraphicsImagePixelFormat::BGR24;
+    const auto declaredBits = mono ? monoSourceBits(image.GetPixelType()) : std::uint8_t{0U};
+    const auto rowBytes = GraphicsImageValidation::minimumRowBytes(outputFormat, static_cast<int>(image.GetWidth()));
+    Pylon::CImageFormatConverter converter;
+    converter.OutputBitAlignment = Pylon::OutputBitAlignment_MsbAligned;
+    converter.OutputPixelFormat = mono ? Pylon::PixelType_Mono16 : Pylon::PixelType_BGR8packed;
+    std::size_t conversionSize = 0U;
+    try {
+        conversionSize = converter.GetBufferSizeForConversion(image);
+    } catch (const Pylon::GenericException&) {
+        recordImageRejection(rejection, evidence, PylonImageRejection::Reason::UnsupportedConversion);
+        return asView();
+    }
+    if (!rowBytes || conversionSize == 0U || conversionSize % image.GetHeight() != 0U
+        || conversionSize / image.GetHeight() > kIntMax)
+    {
+        recordImageRejection(rejection, evidence, PylonImageRejection::Reason::InvalidStride);
+        return asView();
+    }
+    const auto conversionStride = conversionSize / image.GetHeight();
+    if (conversionStride < rowBytes) {
+        recordImageRejection(rejection, evidence, PylonImageRejection::Reason::StrideBelowMinimum,
+            PylonImageRejection::Conversion::Copy, conversionStride, rowBytes,
+            rowBytes * evidence.height);
+        return asView();
+    }
+    if (isCancelled(cancelled)) return false;
+    applyFrameId(builder, capture);
+    auto out = builder.addImage("image",
+        {nullptr, static_cast<int>(image.GetWidth()), static_cast<int>(image.GetHeight()), outputFormat}, "Image");
+    out->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(outputFormat);
+    out->declaredMonoSourceBits = declaredBits;
+    out->sourceFormat = static_cast<int>(image.GetPixelType());
+    out->frameSequence = frameSequence;
+    applyCapture(out.capture(), capture);
+    std::uint8_t* const destination = out.data();
+    if (!destination) {
+        recordImageRejection(rejection, evidence, PylonImageRejection::Reason::StorageRefused,
+            PylonImageRejection::Conversion::Copy, rowBytes, rowBytes, rowBytes * evidence.height);
+        return false;
+    }
+    const auto destinationBytes = rowBytes * image.GetHeight();
+    std::memset(destination, 0, destinationBytes);
+    try {
+        converter.Convert(destination, destinationBytes, image);
+    } catch (const Pylon::GenericException&) {
+        // The conversion failed; the zero-filled image is published and the failure is counted.
+        recordImageRejection(rejection, evidence, PylonImageRejection::Reason::UnsupportedConversion);
+    }
+    if (declaredBits > 0U && declaredBits < 16U)
+    {
+        const int shift = 16 - declaredBits;
+        for (std::size_t offset = 0; offset + 1U < destinationBytes; offset += 2U)
+        {
+            std::uint16_t value;
+            std::memcpy(&value, destination + offset, sizeof(value));
+            value = static_cast<std::uint16_t>(value >> shift);
+            std::memcpy(destination + offset, &value, sizeof(value));
+        }
+    }
+    return !isCancelled(cancelled);
+}
+
+bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
+    const CameraStereoParts& parts,
     const GraphicsFrameRequest& request,
     const PylonScene3DProfile& profile,
-    const std::uint64_t frameSequence,
-    std::optional<PylonImageRejection>* imageRejection,
+    GraphicsFrameBuilder& builder,
+    const CameraCaptureFacts& capture,
+    std::uint64_t frameSequence,
     std::optional<PylonRangeRejection>* rangeRejection,
-    GraphicsFrameContextSource* contextSource,
-    GraphicsFrameError* storageError,
     const std::atomic<bool>* cancelled,
     PylonFrameAnomalies* anomalies) const
 {
-    return withCaptureMetadata(
-        convertGraphicsFrame(container, request, profile, frameSequence, imageRejection,
-            rangeRejection, contextSource, storageError, cancelled, anomalies),
-        capture);
+    const bool ace = profile.family == PylonScene3DProfile::DeviceFamily::StereoAce;
+    if (!ace && profile.family != PylonScene3DProfile::DeviceFamily::StereoMini) {
+        return false;
+    }
+    StereoReport report;
+    report.first = rangeRejection; report.list = anomalies; report.sequence = frameSequence;
+    const StereoPlan plan = planStereo(parts, request, profile, ace, report);
+    // Nothing is published only when every selected part is empty.
+    if (!plan.image.present && plan.range.kind == StereoRangeKind::None) return false;
+    if (isCancelled(cancelled)) return false;
+    applyFrameId(builder, capture);
+    builder.metadata().sourceName = ace ? "Basler Stereo ace" : "Basler Stereo mini";
+    std::optional<GraphicsFrameBuilder::Image> imageHandle, rawHandle;
+    if (plan.image.present) {
+        imageHandle = addStereoImage(builder, plan.image, parts.intensity, "image", "Image", capture, frameSequence);
+        imageHandle->descriptor().registration = GraphicsImageRegistration::Unregistered;
+    }
+    const auto& range = plan.range;
+    const auto& part = ace ? parts.disparity : parts.range;
+    std::optional<GraphicsFrameBuilder::Range> rangeHandle;
+    if (range.kind == StereoRangeKind::Raw) {
+        rawHandle = addStereoImage(builder, range.raw, part, "range-raw", "Range", capture, frameSequence);
+    } else if (range.kind != StereoRangeKind::None) {
+        GraphicsRangeChannel channels = GraphicsRangeChannel::XY | GraphicsRangeChannel::ValidMask;
+        if (range.intensity) channels |= GraphicsRangeChannel::Intensity;
+        if (range.rgb) channels |= GraphicsRangeChannel::Rgb;
+        rangeHandle = builder.addRange("range", range.width, range.height, channels, "Range", "primary");
+        applyCapture(rangeHandle->capture(), capture);
+    }
+    if (isCancelled(cancelled)) return false;
+    bool storageFailed = false;
+    if (imageHandle) {
+        fillStereoImage(*imageHandle, plan.image, parts.intensity);
+        if (!imageHandle->data()) storageFailed = true;
+    }
+    if (rawHandle) {
+        fillStereoImage(*rawHandle, range.raw, part);
+        if (!rawHandle->data()) storageFailed = true;
+    }
+    if (range.kind == StereoRangeKind::Raw) return rawHandle.has_value() && !storageFailed && !isCancelled(cancelled);
+    if (range.kind == StereoRangeKind::None) return imageHandle.has_value() && !storageFailed && !isCancelled(cancelled);
+    if (storageFailed) return false;
+    const bool xyz = range.kind == StereoRangeKind::Xyz;
+    float* const xv = rangeHandle->x(); float* const yv = rangeHandle->y(); float* const zv = rangeHandle->z();
+    std::uint8_t* const mv = rangeHandle->validMask();
+    if (!xv || !yv || !zv) return false;
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto width = static_cast<std::size_t>(range.width);
+    for (std::size_t y = 0; y < static_cast<std::size_t>(range.height); ++y)
+        for (std::size_t x = 0; x < width; ++x) {
+            const auto index = y * width + x;
+            if (xyz) {
+                const auto point = stereoSample<Coord3DPoint>(part, range.stride, x, y);
+                xv[index] = point.x; yv[index] = point.y; zv[index] = point.z;
+                if (mv) mv[index] = std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z)
+                    && point.z > 0.0F ? 1U : 0U;
+                continue;
+            }
+            const auto raw = stereoSample<std::uint16_t>(part, range.stride, x, y);
+            const double scaled = static_cast<double>(raw) * profile.coordinateScale + profile.coordinateOffset;
+            const double depth = range.kind == StereoRangeKind::Disparity
+                ? 1000.0 * profile.baseline * profile.focalLength / scaled : scaled;
+            if (raw == 0U || scaled <= 0.0 || !std::isfinite(depth) || depth <= 0.0) {
+                xv[index] = nan; yv[index] = nan; zv[index] = nan;
+                if (mv) mv[index] = 0U;
+                continue;
+            }
+            const float z = static_cast<float>(depth);
+            xv[index] = static_cast<float>((static_cast<double>(x) - profile.principalPointU) * z / profile.focalLength);
+            yv[index] = static_cast<float>((static_cast<double>(y) - profile.principalPointV) * z / profile.focalLength);
+            zv[index] = z;
+            if (mv) mv[index] = 1U;
+        }
+    const auto& intensityPart = parts.intensity;
+    const auto sourceWidth = static_cast<int>(intensityPart.width);
+    const auto sourceHeight = static_cast<int>(intensityPart.height);
+    const auto intensityStride = stereoStride(intensityPart,
+        intensityPart.width * stereoElementBytes(intensityPart.pixelType));
+    if (range.intensity) {
+        fillIntensity(intensityPart, intensityStride, sourceWidth, sourceHeight,
+                      range.width, range.height, rangeHandle->intensity());
+    }
+    if (range.rgb)
+        fillRgb(intensityPart, intensityStride, sourceWidth, sourceHeight,
+                range.width, range.height, rangeHandle->rgb());
+    // The builder has no range initial-view setter; the host default view applies.
+    RangeFrame& frame = **rangeHandle;
+    frame.lengthUnit = GraphicsLengthUnit::Millimeter;
+    frame.xyCoordinateMode = RangeFrameXYCoordinateMode::ExplicitXY;
+    const auto describe = [](MeasurementFieldDescriptor& field, const char* id, const char* name,
+                             const char* unit, const MeasurementValueDomain domain, const std::uint8_t bits) {
+        field.id.assign(id); field.displayName.assign(name); field.unitSymbol.assign(unit);
+        field.domain = domain; field.sampleKind = MeasurementSampleKind::GridSample; field.bitsPerSample = bits;
+    };
+    if (xyz) describe(frame.rangeField, "basler.xyz.z-coordinate", "Z coordinate", "mm",
+                      MeasurementValueDomain::Calibrated, 32U);
+    else describe(frame.rangeField, ace ? "basler.stereo-ace.depth" : "basler.depth", "Depth", "mm",
+                  MeasurementValueDomain::Calibrated, 16U);
+    describe(frame.intensityField, ace ? "basler.stereo-ace.intensity" : "basler.intensity", "Intensity", "",
+             MeasurementValueDomain::Native, 0U);
+    frame.sensorType.assign(ace ? "Basler Stereo ace" : "Basler Stereo mini");
+    frame.intensityBits = 0U;
+    if (range.intensity) {
+        frame.intensityBits = intensityPart.pixelType == Pylon::PixelType_Mono8 ? 8U : 16U;
+        frame.intensityField.bitsPerSample = frame.intensityBits;
+    }
+    if (profile.colorRegisteredToRange && plan.image.present && imageHandle) {
+        auto& descriptor = imageHandle->descriptor();
+        descriptor.registeredResourceId = "range";
+        descriptor.registration = GraphicsImageRegistration::RegisteredToRange;
+    }
+    return !isCancelled(cancelled);
 }
 
-std::optional<DeviceFrame> PylonGraphicsFrameAdapter::convertGraphicsImageDeviceFrame(
+bool PylonGraphicsFrameAdapter::convertGraphicsFrameToBuilder(
+    const Pylon::CPylonDataContainer& container,
+    const GraphicsFrameRequest& request,
+    const PylonScene3DProfile& profile,
+    GraphicsFrameBuilder& builder,
+    const CameraCaptureFacts& capture,
+    std::uint64_t frameSequence,
+    std::optional<PylonImageRejection>* imageRejection,
+    std::optional<PylonRangeRejection>* rangeRejection,
+    const std::atomic<bool>* cancelled,
+    PylonFrameAnomalies* anomalies) const
+{
+    bool added = false;
+    switch (profile.family)
+    {
+    case PylonScene3DProfile::DeviceFamily::Blaze:
+        applyFrameId(builder, capture);
+        added = _blazeAdapter.convertGraphicsFrameToBuilder(
+            container, request, builder, &capture, frameSequence, rangeRejection, anomalies);
+        break;
+    case PylonScene3DProfile::DeviceFamily::StereoMini:
+    case PylonScene3DProfile::DeviceFamily::StereoAce:
+        added = convertStereoPartsToBuilder(stereoParts(container), request, profile, builder, capture,
+            frameSequence, rangeRejection, cancelled, anomalies);
+        break;
+    case PylonScene3DProfile::DeviceFamily::Image2D:
+        break;
+    }
+
+    const auto partCount = boundedExtent(container.GetDataComponentCount());
+    const auto annotate = [&](PylonRangeRejection& evidence) {
+        evidence.frameRetained = added;
+        evidence.imageRetained = false;
+        evidence.rangeRetained = false;
+        evidence.partCount = partCount;
+    };
+    (void)added;
+    if (rangeRejection && *rangeRejection) annotate(**rangeRejection);
+    if (anomalies)
+        for (std::size_t i = 0; i < anomalies->count; ++i) annotate(anomalies->entries[i]);
+    return added;
+}
+
+namespace {
+
+[[nodiscard]] std::optional<GraphicsFrame> publishBuilder(
+    GraphicsFrameBuilder& builder, const bool added, const std::atomic<bool>* cancelled,
+    GraphicsFrameError* storageError)
+{
+    if (isCancelled(cancelled)) {
+        if (storageError) *storageError = GraphicsFrameError::Disconnected;
+        return std::nullopt;
+    }
+    auto published = builder.publish();
+    if (!published) {
+        if (storageError) *storageError = published.error();
+        return std::nullopt;
+    }
+    if (!added) {
+        if (storageError && *storageError == GraphicsFrameError::None)
+            *storageError = GraphicsFrameError::InvalidInput;
+        return std::nullopt;
+    }
+    return std::move(published).value();
+}
+
+} // namespace
+
+std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertGraphicsImageFrame(
     const Pylon::CPylonImage& image,
     const CameraCaptureFacts& capture,
     GraphicsFrameContextSource& contextSource,
-    const std::uint64_t frameSequence,
+    std::uint64_t frameSequence,
     std::optional<PylonImageRejection>* rejection,
     GraphicsFrameError* storageError,
     const std::atomic<bool>* cancelled) const
 {
-    return withCaptureMetadata(
-        convertGraphicsImageFrame(
-            image, contextSource, frameSequence, rejection, storageError, cancelled),
-        capture);
+    GraphicsFrameBuilder builder(contextSource);
+    const bool added = convertGraphicsImageToBuilder(image, builder, capture, frameSequence, rejection, cancelled);
+    return publishBuilder(builder, added, cancelled, storageError);
+}
+
+std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertGraphicsFrame(
+    const Pylon::CPylonDataContainer& container,
+    const CameraCaptureFacts& capture,
+    const GraphicsFrameRequest& request,
+    const PylonScene3DProfile& profile,
+    GraphicsFrameContextSource& contextSource,
+    std::uint64_t frameSequence,
+    std::optional<PylonImageRejection>* imageRejection,
+    std::optional<PylonRangeRejection>* rangeRejection,
+    GraphicsFrameError* storageError,
+    const std::atomic<bool>* cancelled,
+    PylonFrameAnomalies* anomalies) const
+{
+    GraphicsFrameBuilder builder(contextSource);
+    const bool added = convertGraphicsFrameToBuilder(container, request, profile, builder, capture,
+        frameSequence, imageRejection, rangeRejection, cancelled, anomalies);
+    return publishBuilder(builder, added, cancelled, storageError);
+}
+
+std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertStereoParts(
+    const CameraStereoParts& parts,
+    const GraphicsFrameRequest& request,
+    const PylonScene3DProfile& profile,
+    GraphicsFrameContextSource& contextSource,
+    std::uint64_t frameSequence,
+    std::optional<PylonRangeRejection>* rangeRejection,
+    GraphicsFrameError* storageError,
+    const std::atomic<bool>* cancelled,
+    PylonFrameAnomalies* anomalies) const
+{
+    GraphicsFrameBuilder builder(contextSource);
+    const bool added = convertStereoPartsToBuilder(parts, request, profile, builder, {}, frameSequence,
+        rangeRejection, cancelled, anomalies);
+    return publishBuilder(builder, added, cancelled, storageError);
+}
+
+std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertImageViewFrame(
+    const CameraStereoPartView& part,
+    GraphicsFrameContextSource& contextSource,
+    std::uint64_t frameSequence,
+    std::optional<PylonImageRejection>* rejection,
+    GraphicsFrameError* storageError,
+    const std::atomic<bool>* cancelled) const
+{
+    GraphicsFrameBuilder builder(contextSource);
+    const bool added = convertImageViewToBuilder(part, builder, {}, frameSequence, rejection, cancelled);
+    return publishBuilder(builder, added, cancelled, storageError);
 }

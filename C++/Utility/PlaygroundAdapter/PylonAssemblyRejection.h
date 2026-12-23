@@ -6,7 +6,7 @@
  *
  * The adapter records only the failed rule and fixed numeric layout values. It
  * never stores SDK strings, calibration coefficients or pixel payload. The
- * controller maps these neutral values to the host diagnostic contract.
+ * plugin turns these neutral values into log lines.
  */
 
 #include <array>

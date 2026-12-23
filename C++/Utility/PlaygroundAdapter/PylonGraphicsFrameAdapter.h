@@ -4,10 +4,7 @@
 #include "Camera.h"
 #include "PylonAssemblyRejection.h"
 #include "PylonScene3DProfile.h"
-#include "DeviceRuntime/Contract/DeviceFrame.h"
-#include "engine/GraphicsFrame.h"
-#include "engine/GraphicsFrameContext.h"
-#include "engine/GraphicsImageWriter.h"
+#include <GraphicsEngine/GraphicsFrame.h>
 
 #include <atomic>
 #include <cstdint>
@@ -33,73 +30,98 @@ struct CameraStereoPartView
 };
 struct CameraStereoParts { CameraStereoPartView intensity, range, disparity; };
 
+/**
+ * @brief Converts pylon 2D images and multipart containers into a GraphicsFrameBuilder.
+ *
+ * Conversion never throws on malformed device data: every part is planned at its own
+ * declared extent, copied only as far as the SDK buffer reaches with the rest zero-filled,
+ * and reported through the bounded rejection evidence. The caller publishes the builder.
+ */
 class PylonGraphicsFrameAdapter final
 {
 public:
-    PylonGraphicsFrameAdapter() = default;
-
-    [[nodiscard]] std::optional<GraphicsFrame> convertGraphicsFrame(
-        const Pylon::CPylonDataContainer& container,
-        const GraphicsFrameRequest& request,
-        const PylonScene3DProfile& profile,
-        std::uint64_t frameSequence = 0U,
-        std::optional<PylonImageRejection>* imageRejection = nullptr,
-        std::optional<PylonRangeRejection>* rangeRejection = nullptr,
-        GraphicsFrameContextSource* contextSource = nullptr,
-        GraphicsFrameError* storageError = nullptr,
-        const std::atomic<bool>* cancelled = nullptr,
-        PylonFrameAnomalies* anomalies = nullptr) const;
-
-    /** Pairs one multipart capture with checked immutable metadata and its matching dictionary. */
-    [[nodiscard]] std::optional<DeviceFrame> convertGraphicsDeviceFrame(
-        const Pylon::CPylonDataContainer& container,
-        const CameraCaptureFacts& capture,
-        const GraphicsFrameRequest& request,
-        const PylonScene3DProfile& profile,
-        std::uint64_t frameSequence = 0U,
-        std::optional<PylonImageRejection>* imageRejection = nullptr,
-        std::optional<PylonRangeRejection>* rangeRejection = nullptr,
-        GraphicsFrameContextSource* contextSource = nullptr,
-        GraphicsFrameError* storageError = nullptr,
-        const std::atomic<bool>* cancelled = nullptr,
-        PylonFrameAnomalies* anomalies = nullptr) const;
-
-    /** Fits non-owning Stereo part views into one GE frame while their SDK container is retained; every anomaly is reported. */
-    [[nodiscard]] std::optional<GraphicsFrame> convertStereoParts(
-        const CameraStereoParts& parts, const GraphicsFrameRequest& request,
-        const PylonScene3DProfile& profile, GraphicsFrameContextSource& contextSource,
-        std::uint64_t frameSequence = 0U,
-        std::optional<PylonRangeRejection>* rangeRejection = nullptr,
-        GraphicsFrameError* storageError = nullptr,
-        const std::atomic<bool>* cancelled = nullptr,
-        PylonFrameAnomalies* anomalies = nullptr) const;
-
-    /** Writes a non-owning image part, retaining the caller's bytes for this call. */
-    [[nodiscard]] std::optional<GraphicsFrame> convertImageViewFrame(
-        const CameraStereoPartView& part, GraphicsFrameContextSource& contextSource,
-        std::uint64_t frameSequence = 0U, std::optional<PylonImageRejection>* rejection = nullptr,
-        GraphicsFrameError* storageError = nullptr, const std::atomic<bool>* cancelled = nullptr) const;
-
-    /** Converts one owned 2D pylon image into the canonical GraphicsImage. */
-    [[nodiscard]] GraphicsImage convertGraphicsImage(
+    /** Adds one converted 2D pylon image to @p builder. */
+    [[nodiscard]] bool convertGraphicsImageToBuilder(
         const Pylon::CPylonImage& image,
         GraphicsFrameBuilder& builder,
+        const CameraCaptureFacts& capture = {},
         std::uint64_t frameSequence = 0U,
-        std::optional<PylonImageRejection>* rejection = nullptr) const;
+        std::optional<PylonImageRejection>* rejection = nullptr,
+        const std::atomic<bool>* cancelled = nullptr) const;
 
-    /** Plans and converts one owned 2D pylon image through a whole-frame context transaction. */
+    /** Adds one multipart capture (blaze or Stereo) to @p builder. */
+    [[nodiscard]] bool convertGraphicsFrameToBuilder(
+        const Pylon::CPylonDataContainer& container,
+        const GraphicsFrameRequest& request,
+        const PylonScene3DProfile& profile,
+        GraphicsFrameBuilder& builder,
+        const CameraCaptureFacts& capture = {},
+        std::uint64_t frameSequence = 0U,
+        std::optional<PylonImageRejection>* imageRejection = nullptr,
+        std::optional<PylonRangeRejection>* rangeRejection = nullptr,
+        const std::atomic<bool>* cancelled = nullptr,
+        PylonFrameAnomalies* anomalies = nullptr) const;
+
+    /** Fits non-owning Stereo part views into @p builder while their SDK container is retained. */
+    [[nodiscard]] bool convertStereoPartsToBuilder(
+        const CameraStereoParts& parts,
+        const GraphicsFrameRequest& request,
+        const PylonScene3DProfile& profile,
+        GraphicsFrameBuilder& builder,
+        const CameraCaptureFacts& capture = {},
+        std::uint64_t frameSequence = 0U,
+        std::optional<PylonRangeRejection>* rangeRejection = nullptr,
+        const std::atomic<bool>* cancelled = nullptr,
+        PylonFrameAnomalies* anomalies = nullptr) const;
+
+    /** Writes a non-owning image part into @p builder, retaining the caller's bytes for this call. */
+    [[nodiscard]] bool convertImageViewToBuilder(
+        const CameraStereoPartView& part,
+        GraphicsFrameBuilder& builder,
+        const CameraCaptureFacts& capture = {},
+        std::uint64_t frameSequence = 0U,
+        std::optional<PylonImageRejection>* rejection = nullptr,
+        const std::atomic<bool>* cancelled = nullptr) const;
+
+    /** Converts one pylon image in @p contextSource and publishes the frame. */
     [[nodiscard]] std::optional<GraphicsFrame> convertGraphicsImageFrame(
         const Pylon::CPylonImage& image,
+        const CameraCaptureFacts& capture,
         GraphicsFrameContextSource& contextSource,
         std::uint64_t frameSequence = 0U,
         std::optional<PylonImageRejection>* rejection = nullptr,
         GraphicsFrameError* storageError = nullptr,
         const std::atomic<bool>* cancelled = nullptr) const;
 
-    /** Pairs one 2D pylon image with checked immutable metadata and its matching dictionary. */
-    [[nodiscard]] std::optional<DeviceFrame> convertGraphicsImageDeviceFrame(
-        const Pylon::CPylonImage& image,
+    /** Converts one multipart capture in @p contextSource and publishes the frame. */
+    [[nodiscard]] std::optional<GraphicsFrame> convertGraphicsFrame(
+        const Pylon::CPylonDataContainer& container,
         const CameraCaptureFacts& capture,
+        const GraphicsFrameRequest& request,
+        const PylonScene3DProfile& profile,
+        GraphicsFrameContextSource& contextSource,
+        std::uint64_t frameSequence = 0U,
+        std::optional<PylonImageRejection>* imageRejection = nullptr,
+        std::optional<PylonRangeRejection>* rangeRejection = nullptr,
+        GraphicsFrameError* storageError = nullptr,
+        const std::atomic<bool>* cancelled = nullptr,
+        PylonFrameAnomalies* anomalies = nullptr) const;
+
+    /** Converts Stereo part views in @p contextSource and publishes the frame. */
+    [[nodiscard]] std::optional<GraphicsFrame> convertStereoParts(
+        const CameraStereoParts& parts,
+        const GraphicsFrameRequest& request,
+        const PylonScene3DProfile& profile,
+        GraphicsFrameContextSource& contextSource,
+        std::uint64_t frameSequence = 0U,
+        std::optional<PylonRangeRejection>* rangeRejection = nullptr,
+        GraphicsFrameError* storageError = nullptr,
+        const std::atomic<bool>* cancelled = nullptr,
+        PylonFrameAnomalies* anomalies = nullptr) const;
+
+    /** Converts one part view in @p contextSource and publishes the frame. */
+    [[nodiscard]] std::optional<GraphicsFrame> convertImageViewFrame(
+        const CameraStereoPartView& part,
         GraphicsFrameContextSource& contextSource,
         std::uint64_t frameSequence = 0U,
         std::optional<PylonImageRejection>* rejection = nullptr,

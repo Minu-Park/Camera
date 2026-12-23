@@ -14,8 +14,7 @@ option(CAMERA_BUILD_TESTS "Build focused Camera adapter tests." OFF)
 if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
     set(CAMERA_BUILD_PLAYGROUND_ADAPTER ON)
 endif()
-if(PROJECT_NAME STREQUAL "Camera" AND PROJECT_IS_TOP_LEVEL AND
-   (CAMERA_BUILD_PLAYGROUND_ADAPTER OR CAMERA_BUILD_PLAYGROUND_PLUGIN))
+if(PROJECT_NAME STREQUAL "Camera" AND PROJECT_IS_TOP_LEVEL AND CAMERA_BUILD_PLAYGROUND_PLUGIN)
     find_package(PlaygroundPluginSDK CONFIG REQUIRED)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 endif()
@@ -353,32 +352,28 @@ endif()
 
 if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
     if(NOT TARGET GraphicsEngine::Contracts)
-        message(FATAL_ERROR
-            "[Camera] CAMERA_BUILD_PLAYGROUND_ADAPTER=ON requires "
-            "GraphicsEngine::Contracts. Add GraphicsEngine first or disable the adapter."
-        )
+        find_package(GraphicsEngine CONFIG QUIET)
     endif()
-    if(NOT TARGET Playground::DeviceRuntimeContract)
+    if(NOT TARGET GraphicsEngine::Contracts)
         message(FATAL_ERROR
             "[Camera] CAMERA_BUILD_PLAYGROUND_ADAPTER=ON requires "
-            "Playground::DeviceRuntimeContract. Add the installed Plugin SDK first "
-            "or disable the adapter."
+            "GraphicsEngine::Contracts. Add GraphicsEngine or the installed "
+            "Plugin SDK first, or disable the adapter."
         )
     endif()
 
-    find_package(OpenMP REQUIRED COMPONENTS CXX)
+    # The blaze conversion parallelizes rows when OpenMP is available; the
+    # conversion is identical without it.
+    find_package(OpenMP QUIET COMPONENTS CXX)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
     add_library(CameraPlaygroundAdapter STATIC
         Utility/PlaygroundAdapter/BlazeGraphicsFrameAdapter.h
         Utility/PlaygroundAdapter/BlazeGraphicsFrameAdapter.cpp
         Utility/PlaygroundAdapter/PackedImageRows.h
         Utility/PlaygroundAdapter/PylonAssemblyRejection.h
-        Utility/PlaygroundAdapter/PylonFrameMetadata.h
-        Utility/PlaygroundAdapter/PylonFrameMetadata.cpp
         Utility/PlaygroundAdapter/PylonGraphicsFrameAdapter.h
         Utility/PlaygroundAdapter/PylonGraphicsFrameAdapter.cpp
-        Utility/PlaygroundAdapter/PylonGraphicsFrameStream.h
-        Utility/PlaygroundAdapter/PylonGraphicsFrameStream.cpp
     )
     add_library(Camera::PlaygroundAdapter ALIAS CameraPlaygroundAdapter)
     target_compile_features(CameraPlaygroundAdapter PUBLIC cxx_std_17)
@@ -391,14 +386,15 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
         PUBLIC
             Camera
             GraphicsEngine::Contracts
-            Playground::DeviceRuntimeContract
-        PRIVATE
-            OpenMP::OpenMP_CXX
     )
+    if(OpenMP_CXX_FOUND)
+        target_link_libraries(CameraPlaygroundAdapter PRIVATE OpenMP::OpenMP_CXX)
+    endif()
     message(STATUS "[Camera] Camera::PlaygroundAdapter enabled.")
 
     if(CAMERA_BUILD_TESTS)
         enable_testing()
+
         add_executable(camera_graphics_image_adapter_test
             Utility/PlaygroundAdapter/Tests/GraphicsFrameAdapterTest.cpp
         )
@@ -434,206 +430,116 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
             NAME camera_discovery_diagnostics_test
             COMMAND camera_discovery_diagnostics_test
         )
+
+        add_executable(camera_parameter_mapping_test
+            Utility/PlaygroundAdapter/Tests/ParameterMappingTest.cpp
+        )
+        target_include_directories(camera_parameter_mapping_test PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Plugin"
+        )
+        target_link_libraries(camera_parameter_mapping_test
+            PRIVATE
+                Camera
+        )
+        add_test(
+            NAME camera_parameter_mapping_test
+            COMMAND camera_parameter_mapping_test
+        )
+        set_tests_properties(camera_parameter_mapping_test PROPERTIES
+            ENVIRONMENT "PYLON_CAMEMU=2;QT_QPA_PLATFORM=offscreen"
+            TIMEOUT 120
+        )
     endif()
 endif()
 
 if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
-    if(NOT CAMERA_BUILD_PLAYGROUND_ADAPTER)
+    if(NOT TARGET Playground::DevicePluginSDK)
         message(FATAL_ERROR
-            "[Camera] CAMERA_BUILD_PLAYGROUND_PLUGIN=ON requires "
-            "CAMERA_BUILD_PLAYGROUND_ADAPTER."
+            "[Camera] CAMERA_BUILD_PLAYGROUND_PLUGIN=ON requires the installed "
+            "Playground Plugin SDK. Configure with its prefix in CMAKE_PREFIX_PATH."
         )
     endif()
-    if(NOT TARGET Playground::DeviceRuntimeContract)
-        message(FATAL_ERROR
-            "[Camera] CAMERA_BUILD_PLAYGROUND_PLUGIN=ON requires "
-            "Playground::DeviceRuntimeContract."
-        )
-    endif()
-    find_package(Qt6 REQUIRED COMPONENTS Core Concurrent)
 
-    add_library(CameraPlugin MODULE
-        Utility/PlaygroundAdapter/Plugin/CameraPlugin.cpp
-        Utility/PlaygroundAdapter/Source/CameraSourceController.h
-        Utility/PlaygroundAdapter/Source/CameraSourceController.cpp
-        Utility/PlaygroundAdapter/Source/CameraParameterControl.cpp
-    )
-    playground_sdk_add_runtime_contract(CameraPlugin)
-    set_target_properties(CameraPlugin PROPERTIES
-        PREFIX ""
-        OUTPUT_NAME CameraPlugin
-        AUTOMOC ON
-        PLAYGROUND_PLUGIN_PACKAGE
-            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/Package.cmake"
-        PLAYGROUND_PLUGIN_PACKAGE_PAYLOAD_DIR
-            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/Payload"
-    )
-    target_compile_features(CameraPlugin PRIVATE cxx_std_17)
-    target_include_directories(CameraPlugin PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}"
-        "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Source"
-        "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Plugin"
-    )
-    target_link_libraries(CameraPlugin PRIVATE
-        Playground::DeviceRuntimeContract
-        Camera::PlaygroundAdapter
-        Qt6::Core
-        Qt6::Concurrent
-    )
-    if(CAMERA_BUILD_TESTS)
-        # The controller sources are compiled into the plugin MODULE, so the test compiles them too.
-        find_package(Qt6 REQUIRED COMPONENTS Test)
-        add_executable(camera_parameter_control_test
-            Utility/PlaygroundAdapter/Tests/ParameterControlTest.cpp
-            Utility/PlaygroundAdapter/Source/CameraSourceController.cpp
-            Utility/PlaygroundAdapter/Source/CameraParameterControl.cpp
-        )
-        playground_sdk_add_runtime_contract(camera_parameter_control_test)
-        set_target_properties(camera_parameter_control_test PROPERTIES AUTOMOC ON)
-        target_compile_features(camera_parameter_control_test PRIVATE cxx_std_17)
-        target_include_directories(camera_parameter_control_test PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Source"
-        )
-        target_link_libraries(camera_parameter_control_test PRIVATE
-            Playground::DeviceRuntimeContract
-            Camera::PlaygroundAdapter
-            Qt6::Core
-            Qt6::Concurrent
-            Qt6::Test
-        )
-        # Emulator-backed cases skip when the pylon camera emulator is not installed. Each emulator
-        # case opens and closes its own camera, which costs about 26 s, and several cases assert the
-        # open, claim and destruction lifecycle themselves, so the cases cannot share one opened
-        # camera. The cases run as four CTest entries over disjoint slot lists, each well inside the
-        # timeout. initTestCase and cleanupTestCase run in every entry. The union of the lists must
-        # equal every slot of the test class: the check below runs the built QtTest executable before
-        # any group so source formatting cannot hide a slot.
-        set(CAMERA_PARAMETER_CONTROL_TESTS_TARGETS_AND_CONNECTIONS
-            catalogFromDiscoveryMapsEveryWaitOutcome
-            targetResolutionReportsDeadlineAsTimeout
-            terminalEmptyStartupCatalogIsPublishedNotTimeout
-            firstConnectionTargetsRequestUsesWorkerDiscoveryCatalog
-            firstTargetsRequestWaitsForDelayedStartupDiscovery
-            closingControllerCancelsWaitingTargetRead
-            targetObservationWaitsForEnumerationAlreadyInFlightPastBudget
-            emptyDelayedEnumerationCompletesWithoutObserverFailureAfterBudget
-            startupDiscoveryDoesNotEnumerateAgainAtItsDeadline
-            preflightCatalogReturnsWhileScanRunsThenSessionTargetsWait
-            completeCatalogWaitsForTerminalScanAndReportsCancellation
-            connectionCapabilityRejectsMalformedCallsAndCompletesExactlyOnce
-            acceptedConnectionWorkDrainsOnControllerDestruction
-            connectionLifecycleUsesExactEmulatedTargets
-            connectionStateReportsItsSourceAndDeliveredFrames
-            removedCameraReleasesItsClaimBeforeAnotherTarget
-            concurrentConnectRequestsKeepOneClaim
-        )
-        set(CAMERA_PARAMETER_CONTROL_TESTS_PARAMETERS
-            emulatedSdkParametersAndConnectionLifetime
-            parameterVisibilityUsesConcreteGenApiNodes
-            unavailableUserFacingFeatureStaysVisibleThroughAccessTransitions
-            parameterTreeCarriesGenApiStructure
-            parameterChangesDeliverSnapshotDeltaAndWritability
-            parameterChangeOverflowResyncs
-        )
-        set(CAMERA_PARAMETER_CONTROL_TESTS_ACQUISITION_AND_CANCELLATION
-            releasingTheLastSubscriptionStopsQueuedRootObservations
-            destroyingTheControllerDuringQueuedRootObservationsEndsPromptly
-            releasingTheLastSubscriptionDropsTheRestOfAPerNameBatch
-            newSubscriptionDuringACancelledReadStillGetsItsSnapshot
-            emulatedSingleAndLiveFollowAcquisitionMode
-        )
-        set(CAMERA_PARAMETER_CONTROL_TESTS_QUERIES
-            parameterQueryAdmissionAndCapability
-            parameterQueryFiltersPaginationAndNoEffects
-            parameterQueryRevisionChangeAndControl
-            parameterQueryReconnectAndStaleConnections
-            parameterQueryTeardownAndCallbackDrain
-        )
-        set(_parameter_control_assigned
-            ${CAMERA_PARAMETER_CONTROL_TESTS_TARGETS_AND_CONNECTIONS}
-            ${CAMERA_PARAMETER_CONTROL_TESTS_PARAMETERS}
-            ${CAMERA_PARAMETER_CONTROL_TESTS_ACQUISITION_AND_CANCELLATION}
-            ${CAMERA_PARAMETER_CONTROL_TESTS_QUERIES})
-        set(_parameter_control_test_environment "PYLON_CAMEMU=1;QT_QPA_PLATFORM=offscreen")
-        add_test(NAME camera_parameter_control_test_inventory
-            COMMAND "${CMAKE_COMMAND}"
-                "-DTEST_EXECUTABLE=$<TARGET_FILE:camera_parameter_control_test>"
-                "-DEXPECTED_FUNCTIONS=${_parameter_control_assigned}"
-                -P "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Tests/VerifyQtTestFunctions.cmake")
-        set_tests_properties(camera_parameter_control_test_inventory PROPERTIES
-            ENVIRONMENT "${_parameter_control_test_environment}"
-            FIXTURES_SETUP camera_parameter_control_inventory
-            TIMEOUT 30
-        )
-        function(camera_add_parameter_control_test entry)
-            # QtTest can emit its normal text plus a separate per-case timed report.
-            # Distinct config/group names avoid collisions during parallel CTest.
-            add_test(NAME camera_parameter_control_test_${entry}
-                COMMAND camera_parameter_control_test ${ARGN}
-                    -o -,txt
-                    -o "${CMAKE_CURRENT_BINARY_DIR}/camera-parameter-${entry}-$<CONFIG>.junit.xml,junitxml")
-            set_tests_properties(camera_parameter_control_test_${entry} PROPERTIES
-                ENVIRONMENT "${_parameter_control_test_environment}"
-                FIXTURES_REQUIRED camera_parameter_control_inventory
-                TIMEOUT 360
-            )
-        endfunction()
-        camera_add_parameter_control_test(targets_and_connections
-            ${CAMERA_PARAMETER_CONTROL_TESTS_TARGETS_AND_CONNECTIONS})
-        camera_add_parameter_control_test(parameters
-            ${CAMERA_PARAMETER_CONTROL_TESTS_PARAMETERS})
-        camera_add_parameter_control_test(acquisition_and_cancellation
-            ${CAMERA_PARAMETER_CONTROL_TESTS_ACQUISITION_AND_CANCELLATION})
-        camera_add_parameter_control_test(queries
-            ${CAMERA_PARAMETER_CONTROL_TESTS_QUERIES})
-
-        # Device-free sampling and host-enum mapping checks for assembly evidence.
-        add_executable(camera_rejection_sampling_test
-            Utility/PlaygroundAdapter/Tests/RejectionSamplingTest.cpp
-            Utility/PlaygroundAdapter/Source/CameraSourceController.cpp
-            Utility/PlaygroundAdapter/Source/CameraParameterControl.cpp
-        )
-        playground_sdk_add_runtime_contract(camera_rejection_sampling_test)
-        set_target_properties(camera_rejection_sampling_test PROPERTIES AUTOMOC ON)
-        target_compile_features(camera_rejection_sampling_test PRIVATE cxx_std_17)
-        target_include_directories(camera_rejection_sampling_test PRIVATE
-            "${CMAKE_CURRENT_SOURCE_DIR}"
-            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter"
-            "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Source"
-        )
-        target_link_libraries(camera_rejection_sampling_test PRIVATE
-            Playground::DeviceRuntimeContract
-            Camera::PlaygroundAdapter
-            Qt6::Core
-            Qt6::Concurrent
-            Qt6::Test
-        )
-        add_test(NAME camera_rejection_sampling_test COMMAND camera_rejection_sampling_test)
-        set_tests_properties(camera_rejection_sampling_test PROPERTIES
-            ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
-        )
-    endif()
-    include("${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/RuntimeStaging.cmake")
-    camera_prepare_playground_plugin_runtime(CameraPlugin)
-    if(PROJECT_NAME STREQUAL "Camera" AND PROJECT_IS_TOP_LEVEL)
-        if(APPLE)
-            set_target_properties(CameraPlugin PROPERTIES BUILD_WITH_INSTALL_RPATH ON
-                INSTALL_RPATH "@loader_path/runtime;@executable_path/../Frameworks")
-        elseif(UNIX)
-            set_target_properties(CameraPlugin PROPERTIES BUILD_WITH_INSTALL_RPATH ON
-                INSTALL_RPATH "$ORIGIN/runtime")
+    # Vendor runtime payload staged below the package runtime directory. The
+    # plugin finds these directories again at load time for the GenTL producer
+    # search path; see the plugin constructor.
+    set(camera_plugin_runtime_files)
+    if(APPLE)
+        if("${camera_pylon_macos_framework}" STREQUAL ""
+           OR NOT IS_DIRECTORY "${camera_pylon_macos_framework}")
+            message(FATAL_ERROR
+                "[Camera] CameraPlugin requires the macOS pylon SDK framework selected "
+                "at configure time. Set PYLON_ROOT or pylon_DIR to a complete framework "
+                "with Headers/ and pylon-targets.cmake, or install the SDK in "
+                "/Library/Frameworks.")
         endif()
-        get_target_property(camera_package_file CameraPlugin PLAYGROUND_PLUGIN_PACKAGE)
-        playground_sdk_package_plugin(CameraPlugin
-            PACKAGE_FILE "${camera_package_file}"
-            ICON "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Package/icon.png")
+        list(APPEND camera_plugin_runtime_files "${camera_pylon_macos_framework}")
+    elseif(WIN32)
+        set(PLAYGROUND_LOCAL_PYLON_RUNTIME_DIR
+            "C:/Program Files/Basler/pylon/Runtime/x64" CACHE PATH
+            "Directory containing local Basler Pylon runtime DLLs and CTI files for Windows bundling."
+        )
+        if(NOT IS_DIRECTORY "${PLAYGROUND_LOCAL_PYLON_RUNTIME_DIR}")
+            message(FATAL_ERROR
+                "[Camera] Required local Pylon runtime directory not found at "
+                "'${PLAYGROUND_LOCAL_PYLON_RUNTIME_DIR}'. "
+                "Set PLAYGROUND_LOCAL_PYLON_RUNTIME_DIR.")
+        endif()
+        set(camera_plugin_payload_dir "${CMAKE_CURRENT_BINARY_DIR}/plugin-runtime-payload/pylon-runtime")
+        file(REMOVE_RECURSE "${camera_plugin_payload_dir}")
+        file(MAKE_DIRECTORY "${camera_plugin_payload_dir}")
+        # CXP is owned by FramegrabberPlugin. Exclude pylonCXP so Camera cannot
+        # load a second CXP GenTL producer for the same board. Qt is Core-owned:
+        # a private Qt in the package can shadow the worker's Qt and break the
+        # plugin ABI. The pylon DataProcessing GUI and VTool editor DLLs are
+        # standalone Qt Widgets design tools, not part of the widget-free capture
+        # runtime; no staged capture payload imports them. Their OpenGL helper
+        # glew32.dll imports opengl32.dll and is excluded for the same reason.
+        file(COPY "${PLAYGROUND_LOCAL_PYLON_RUNTIME_DIR}/"
+            DESTINATION "${camera_plugin_payload_dir}"
+            PATTERN "pylonCXP" EXCLUDE
+            PATTERN "Qt5*" EXCLUDE
+            PATTERN "Qt6*" EXCLUDE
+            PATTERN "qt*" EXCLUDE
+            PATTERN "*DataProcessingGui*" EXCLUDE
+            PATTERN "*Editor*" EXCLUDE
+            PATTERN "*glew*" EXCLUDE
+        )
+        list(APPEND camera_plugin_runtime_files "${camera_plugin_payload_dir}")
+    elseif(UNIX)
+        set(camera_linux_pylon_lib_dir "")
+        foreach(candidate
+                "/opt/pylon/lib" "/opt/pylon/lib64" "/opt/pylon5/lib" "/opt/pylon5/lib64")
+            if(IS_DIRECTORY "${candidate}")
+                set(camera_linux_pylon_lib_dir "${candidate}")
+                break()
+            endif()
+        endforeach()
+        if(camera_linux_pylon_lib_dir)
+            file(GLOB camera_plugin_runtime_files "${camera_linux_pylon_lib_dir}/*.so*")
+        else()
+            message(WARNING
+                "[Camera] Basler Pylon library directory not found on Linux. "
+                "Standalone bundling might miss pylon dependencies.")
+        endif()
     endif()
+
+    playground_add_device_plugin(CameraPlugin
+        ID camera
+        NAME "Camera"
+        VERSION ${PROJECT_VERSION}
+        DESCRIPTION "Discover and configure Basler cameras, and acquire 2D images and supported 3D payloads."
+        SOURCES Utility/PlaygroundAdapter/Plugin/CameraPlugin.cpp
+        LIBRARIES Camera::PlaygroundAdapter
+        RUNTIME_FILES ${camera_plugin_runtime_files}
+        ICON "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Plugin/icon.png"
+        SUPPORTS_3D
+    )
     message(STATUS "[Camera] CameraPlugin enabled.")
 endif()
 
 # Keep contract assertions active in Release validation.
-foreach(module_test IN ITEMS camera_graphics_image_adapter_test camera_grab_diagnostics_test camera_discovery_diagnostics_test)
+foreach(module_test IN ITEMS camera_graphics_image_adapter_test camera_grab_diagnostics_test camera_discovery_diagnostics_test camera_parameter_mapping_test)
     if(TARGET ${module_test})
         target_compile_options(${module_test} PRIVATE
             $<$<CXX_COMPILER_ID:MSVC>:/UNDEBUG>

@@ -1,7 +1,6 @@
 #include "BlazeGraphicsFrameAdapter.h"
+#include "Camera.h"
 #include "PackedImageRows.h"
-
-#include "graphics/data/GraphicsRangeFrameWriter.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,7 +8,6 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
-#include <utility>
 
 namespace {
 #define GRAPHICSENGINE_OMP_PARALLEL_FOR _Pragma("omp parallel for")
@@ -21,45 +19,6 @@ struct Coord3DPoint
     float y;
     float z;
 };
-
-struct BlazeFrameOptions
-{
-    constexpr BlazeFrameOptions(const bool flipVertical = false,
-                                  const bool flipHorizontal = false,
-                                  const bool rotatePointCloudAroundX180 = false,
-                                  const GraphicsFrameComponent components = GraphicsFrameComponent::All,
-                                  const bool includeRangeAuxiliaryChannels = true,
-                                  const bool includePointCloudColors = true) noexcept
-        : flipVertical(flipVertical)
-        , flipHorizontal(flipHorizontal)
-        , rotatePointCloudAroundX180(rotatePointCloudAroundX180)
-        , components(components)
-        , includeRangeAuxiliaryChannels(includeRangeAuxiliaryChannels)
-        , includePointCloudColors(includePointCloudColors)
-    {
-    }
-
-    bool flipVertical;
-    bool flipHorizontal;
-    bool rotatePointCloudAroundX180;
-    GraphicsFrameComponent components;
-    bool includeRangeAuxiliaryChannels;
-    bool includePointCloudColors;
-};
-
-[[nodiscard]] constexpr BlazeFrameOptions blazeFrameOptionsFromRequest(
-    const GraphicsFrameRequest& request,
-    const bool flipVertical = false,
-    const bool flipHorizontal = false,
-    const bool rotatePointCloudAroundX180 = false) noexcept
-{
-    return BlazeFrameOptions(flipVertical,
-                               flipHorizontal,
-                               rotatePointCloudAroundX180,
-                               request.components,
-                               request.includeRangeAuxiliaryChannels,
-                               request.includePointCloudColors);
-}
 
 [[nodiscard]] std::size_t bytesPerPixel(const Pylon::EPixelType pixelType) noexcept
 {
@@ -108,17 +67,6 @@ struct BlazeFrameOptions
     return stride > 0U;
 }
 
-[[nodiscard]] std::size_t orientedIndex(const std::size_t x,
-                                        const std::size_t y,
-                                        const std::size_t width,
-                                        const std::size_t height,
-                                        const BlazeFrameOptions& options) noexcept
-{
-    const std::size_t dstX = options.flipHorizontal ? (width - 1U - x) : x;
-    const std::size_t dstY = options.flipVertical ? (height - 1U - y) : y;
-    return dstY * width + dstX;
-}
-
 [[nodiscard]] std::uint16_t boundedScalar(const BlazeScalarSource& source,
                                                 std::size_t x, std::size_t y) noexcept
 {
@@ -155,8 +103,7 @@ struct BlazeFrameOptions
 void writeScalarComponent(const BlazeScalarSource& component,
                           const std::size_t width,
                           const std::size_t height,
-                          float* values,
-                          const BlazeFrameOptions& options)
+                          float* values)
 {
     if (values == nullptr || component.data == nullptr || component.stride == 0U)
     {
@@ -169,7 +116,7 @@ void writeScalarComponent(const BlazeScalarSource& component,
         const auto y = static_cast<std::size_t>(ySigned);
         for (std::size_t x = 0; x < width; ++x)
         {
-            values[orientedIndex(x, y, width, height, options)] =
+            values[y * width + x] =
                 static_cast<float>(boundedScalar(component, x, y));
         }
     }
@@ -215,16 +162,6 @@ void writeScalarComponent(const BlazeScalarSource& component,
 [[nodiscard]] bool isFinitePoint(const Coord3DPoint& point) noexcept
 {
     return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z);
-}
-
-[[nodiscard]] InitialView3D blazeInitialView(const double distanceScale) noexcept
-{
-    InitialView3D view;
-    view.lookDirection = {0.0, 0.0, 1.0};
-    view.viewUp = {0.0, -1.0, 0.0};
-    view.parallelProjection = false;
-    view.distanceScale = distanceScale;
-    return view;
 }
 
 [[nodiscard]] PylonRangeRejection rangeEvidence(
@@ -291,22 +228,53 @@ void recordRangeRejection(std::optional<PylonRangeRejection>* rejection,
     return false;
 }
 
-std::optional<GraphicsFrame> buildBlazeFrame(
+void applyCapture(GraphicsCaptureInfo& capture, const CameraCaptureFacts* facts)
+{
+    if (facts && facts->timestampTicks)
+        capture.time = {*facts->timestampTicks, 0U, GraphicsClock::Device};
+}
+
+struct BlazeImagePlan
+{
+    bool present = false;
+    int width = 0, height = 0;
+    GraphicsImagePixelFormat format = GraphicsImagePixelFormat::Mono8;
+    std::size_t rowBytes = 0;
+};
+
+[[nodiscard]] bool planScalarImage(const BlazeScalarSource& scalar, const BlazeRangeSource& source,
+                                   BlazeImagePlan& plan) noexcept
+{
+    plan.width = scalar.width > 0 ? scalar.width : source.width;
+    plan.height = scalar.height > 0 ? scalar.height : source.height;
+    const auto imageHeight = static_cast<std::size_t>(plan.height);
+    const auto bpp = bytesPerPixel(scalar.pixelType);
+    plan.format = bpp == 2U ? GraphicsImagePixelFormat::Mono16
+        : bpp == 3U ? GraphicsImagePixelFormat::RGB24
+        : bpp == 4U ? GraphicsImagePixelFormat::Mono32 : GraphicsImagePixelFormat::Mono8;
+    plan.rowBytes = GraphicsImageValidation::minimumRowBytes(plan.format, plan.width);
+    if (!plan.rowBytes || plan.rowBytes > static_cast<std::size_t>((std::numeric_limits<int>::max)())
+        || imageHeight > (std::numeric_limits<std::size_t>::max)() / plan.rowBytes) return false;
+    plan.present = true;
+    return true;
+}
+
+bool buildBlazeToBuilder(
     const BlazeRangeSource& source,
-    const BlazeFrameOptions& options,
-    GraphicsFrameContextSource& contextSource,
+    const GraphicsFrameRequest& request,
+    GraphicsFrameBuilder& builder,
+    const CameraCaptureFacts* capture,
     const std::uint64_t frameSequence,
     std::optional<PylonRangeRejection>* rejection,
-    GraphicsFrameError* storageError,
-    const std::atomic<bool>* cancelled, PylonFrameAnomalies* anomalies)
+    PylonFrameAnomalies* anomalies)
 {
     const auto record = [&](PylonRangeRejection evidence, std::uint32_t part = (std::numeric_limits<std::uint32_t>::max)()) {
         evidence.affectedPart = part == (std::numeric_limits<std::uint32_t>::max)() ? source.rangePartIndex : part;
         if (anomalies) anomalies->add(evidence);
         recordRangeRejection(rejection, evidence);
     };
-    const bool wantsRangeFrame = hasGraphicsFrameComponent(options.components, GraphicsFrameComponent::Range);
-    const bool wantsPointCloud = hasGraphicsFrameComponent(options.components, GraphicsFrameComponent::PointCloud);
+    const bool wantsRangeFrame = hasGraphicsFrameComponent(request.components, GraphicsFrameComponent::Range);
+    const bool wantsPointCloud = hasGraphicsFrameComponent(request.components, GraphicsFrameComponent::PointCloud);
     const bool rangePresent = source.coordinates && source.coordinateReadableBytes != 0U && !source.rangeAsImage;
     const bool rawRangeImage = (wantsRangeFrame || wantsPointCloud) && source.rangeAsImage
         && source.rawRange.data && source.rawRange.readableBytes;
@@ -321,7 +289,7 @@ std::optional<GraphicsFrame> buildBlazeFrame(
     if (source.hasConfidence && !confidencePresent)
         record(rangeEvidence(source, frameSequence, PylonRangeRejection::Reason::MissingData), confidencePartIndex);
     const bool hasRange = (wantsRangeFrame || wantsPointCloud) && rangePresent;
-    const bool wantsImage = hasGraphicsFrameComponent(options.components, GraphicsFrameComponent::Image)
+    const bool wantsImage = hasGraphicsFrameComponent(request.components, GraphicsFrameComponent::Image)
         && intensityPresent;
     const auto sameExtent = [&](const BlazeScalarSource& scalar) {
         return (scalar.width <= 0 || scalar.width == source.width)
@@ -338,7 +306,7 @@ std::optional<GraphicsFrame> buildBlazeFrame(
         if (wantsRangeFrame || wantsPointCloud)
             record(rangeEvidence(source, frameSequence,
                 source.coordinates ? PylonRangeRejection::Reason::MissingRange : PylonRangeRejection::Reason::MissingData));
-        return std::nullopt;
+        return false;
     }
     const auto minimumRowBytes = source.width > 0
         && static_cast<std::uint64_t>(source.width)
@@ -347,7 +315,7 @@ std::optional<GraphicsFrame> buildBlazeFrame(
     if (source.width <= 0 || source.height <= 0) {
         record(rangeEvidence(source, frameSequence,
             PylonRangeRejection::Reason::InvalidDimensions, minimumRowBytes));
-        return std::nullopt;
+        return false;
     }
     if (!rangePresent && !rawRangeImage && (wantsRangeFrame || wantsPointCloud))
         record(rangeEvidence(source, frameSequence,
@@ -400,148 +368,114 @@ std::optional<GraphicsFrame> buildBlazeFrame(
     // A point cloud is derived from the range by the consumer, so a
     // PointCloud-only request still carries the range. Its RGB channel keeps
     // the grayscale intensity colours the explicit cloud used to carry.
-    const bool includeIntensity = wantsRangeFrame && options.includeRangeAuxiliaryChannels
+    const bool includeIntensity = wantsRangeFrame && request.includeRangeAuxiliaryChannels
         && intensityPresent && intensitySame;
-    const bool includeConfidence = wantsRangeFrame && options.includeRangeAuxiliaryChannels
+    const bool includeConfidence = wantsRangeFrame && request.includeRangeAuxiliaryChannels
         && confidencePresent && confidenceSame;
-    const bool includePointColors = wantsPointCloud && options.includePointCloudColors
+    const bool includePointColors = wantsPointCloud && request.includePointCloudColors
         && intensityPresent && intensitySame;
     const BlazeScalarSource* const pointColorSource =
         includePointColors ? &source.intensity : nullptr;
 
-    GraphicsRangeFrameLayout layout;
-    layout.width = source.width;
-    layout.height = source.height;
-    layout.channels.x = true;
-    layout.channels.y = true;
-    layout.channels.validMask = !allValid;
-    layout.channels.intensity = includeIntensity;
-    layout.channels.confidence = includeConfidence;
-    layout.channels.rgb = includePointColors;
-    auto rangePlan = planGraphicsRangeWrite(layout);
-    if (hasRange && !rangePlan) {
-        if (storageError) *storageError = rangePlan.error();
-        return std::nullopt;
+    GraphicsRangeChannel channels = GraphicsRangeChannel::XY;
+    if (!allValid) channels |= GraphicsRangeChannel::ValidMask;
+    if (includeIntensity) channels |= GraphicsRangeChannel::Intensity;
+    if (includeConfidence) channels |= GraphicsRangeChannel::Confidence;
+    if (includePointColors) channels |= GraphicsRangeChannel::Rgb;
+
+    // The builder obtains all samples in one block, so every part is added before any
+    // sample is accessed. A range the builder cannot lay out is reported before adding.
+    const auto count = width * height;
+    const std::size_t rangeBytesPerSample = sizeof(float) * 3U + (!allValid ? 1U : 0U)
+        + (includeIntensity ? sizeof(float) : 0U) + (includeConfidence ? sizeof(float) : 0U)
+        + (includePointColors ? 3U : 0U);
+    if (hasRange && (count > (std::numeric_limits<std::size_t>::max)() / rangeBytesPerSample
+            || count > static_cast<std::size_t>((std::numeric_limits<int>::max)()))) {
+        record(rangeEvidence(source, frameSequence, PylonRangeRejection::Reason::SizeLimitExceeded,
+            minimumRowBytes, source.coordinateStride));
+        return false;
     }
-    auto planImage = [&](const BlazeScalarSource& scalar, GraphicsImageWriteLayout& layout) {
-        GraphicsImageWriterSource image;
-        image.data = scalar.data;
-        image.width = scalar.width > 0 ? scalar.width : source.width;
-        image.height = scalar.height > 0 ? scalar.height : source.height;
-        const auto imageHeight = static_cast<std::size_t>(image.height);
-        const auto bpp = bytesPerPixel(scalar.pixelType);
-        image.pixelFormat = bpp == 2U ? GraphicsImagePixelFormat::Mono16
-            : bpp == 3U ? GraphicsImagePixelFormat::RGB24
-            : bpp == 4U ? GraphicsImagePixelFormat::Mono32 : GraphicsImagePixelFormat::Mono8;
-        image.bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(image.pixelFormat);
-        const auto rowBytes = GraphicsImageValidation::minimumRowBytes(image.pixelFormat, image.width);
-        if (!rowBytes || rowBytes > static_cast<std::size_t>((std::numeric_limits<int>::max)())
-            || imageHeight > (std::numeric_limits<std::size_t>::max)() / rowBytes) return false;
-        image.stride = static_cast<int>(rowBytes); image.size = rowBytes * imageHeight;
-        auto plan = planGraphicsImageWrite(image);
-        if (!plan) return false;
-        layout = plan.value();
-        return true;
+    BlazeImagePlan intensityLayout, confidenceLayout, rawRangeLayout;
+    if ((intensityImage && !planScalarImage(source.intensity, source, intensityLayout))
+        || (confidenceImage && !planScalarImage(source.confidence, source, confidenceLayout))
+        || (rawRangeImage && !planScalarImage(source.rawRange, source, rawRangeLayout))) {
+        return false;
+    }
+    std::size_t requestedBytes = 0U;
+    const auto addBytes = [&](const BlazeImagePlan& plan) {
+        if (plan.present) requestedBytes += plan.rowBytes * static_cast<std::size_t>(plan.height);
     };
-    GraphicsImageWriteLayout intensityLayout, confidenceLayout, rawRangeLayout;
-    if ((intensityImage && !planImage(source.intensity, intensityLayout))
-        || (confidenceImage && !planImage(source.confidence, confidenceLayout))
-        || (rawRangeImage && !planImage(source.rawRange, rawRangeLayout))) {
-        if (storageError) *storageError = GraphicsFrameError::Capacity; return std::nullopt;
+    if (intensityImage) addBytes(intensityLayout);
+    if (confidenceImage) addBytes(confidenceLayout);
+    if (rawRangeImage) addBytes(rawRangeLayout);
+    if (hasRange) requestedBytes += count * rangeBytesPerSample;
+
+    auto addScalarImage = [&](const BlazeScalarSource& scalar, const BlazeImagePlan& plan,
+                              const char* id, const char* label) {
+        auto image = builder.addImage(id, {nullptr, plan.width, plan.height, plan.format}, label, "primary");
+        image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(plan.format);
+        image->sourceFormat = static_cast<int>(scalar.pixelType);
+        image->frameSequence = frameSequence;
+        applyCapture(image.capture(), capture);
+        return image;
+    };
+    std::optional<GraphicsFrameBuilder::Image> intensityHandle, confidenceHandle, rawHandle;
+    if (intensityImage) intensityHandle = addScalarImage(source.intensity, intensityLayout, "image", "Intensity");
+    if (confidenceImage) confidenceHandle = addScalarImage(source.confidence, confidenceLayout, "confidence", "Confidence");
+    if (rawRangeImage) rawHandle = addScalarImage(source.rawRange, rawRangeLayout, "range-raw", "Range");
+    std::optional<GraphicsFrameBuilder::Range> rangeHandle;
+    if (hasRange) {
+        rangeHandle = builder.addRange("range", source.width, source.height, channels, "Range", "primary");
+        applyCapture(rangeHandle->capture(), capture);
     }
-    std::size_t sampleBytes = 0U;
-    if ((intensityImage && !appendAligned(sampleBytes, intensityLayout.bytes, intensityLayout.alignment))
-        || (confidenceImage && !appendAligned(sampleBytes, confidenceLayout.bytes, confidenceLayout.alignment))
-        || (rawRangeImage && !appendAligned(sampleBytes, rawRangeLayout.bytes, rawRangeLayout.alignment))
-        || (hasRange && !appendAligned(sampleBytes, rangePlan.value().totalBytes, rangePlan.value().alignment))) {
-        if (storageError) *storageError = GraphicsFrameError::Capacity; return std::nullopt;
-    }
-    if (cancelled && cancelled->load(std::memory_order_acquire)) {
-        if (storageError) *storageError = GraphicsFrameError::Disconnected;
-        return std::nullopt;
-    }
-    auto context = contextSource.beginFrame(sampleBytes);
-    if (!context) {
-        if (storageError) *storageError = context.error();
-        return std::nullopt;
-    }
-    if (cancelled && cancelled->load(std::memory_order_acquire)) {
-        if (storageError) *storageError = GraphicsFrameError::Disconnected;
-        return std::nullopt;
-    }
-    GraphicsFrameBuilder builder(context.value());
-    auto appendImage = [&](const BlazeScalarSource& scalar, const GraphicsImageWriteLayout& imageLayout,
-                           const char* id, const char* label) {
-        auto reserved = builder.reserve<std::uint8_t>(imageLayout.bytes, imageLayout.alignment);
-        if (!reserved) { if (storageError) *storageError = reserved.error(); return false; }
-        auto region = std::move(reserved).value();
-        CameraAdapterDetail::copyPackedRows(region, imageLayout, scalar.data, scalar.readableBytes, scalar.stride);
-        GraphicsImage image;
-        image.pixels = builder.seal(std::move(region)); image.width = imageLayout.width; image.height = imageLayout.height;
-        image.stride = imageLayout.strideBytes; image.pixelFormat = imageLayout.format;
-        image.bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(imageLayout.format);
-        image.sourceFormat = static_cast<int>(scalar.pixelType); image.frameSequence = frameSequence;
-        builder.addImage(id, std::move(image), label, "primary");
-        if (hasRange && imageLayout.width == source.width && imageLayout.height == source.height) {
-            auto& descriptor = builder.content().images.back().descriptor;
+    bool storageFailed = false;
+    const auto recordStorage = [&]() {
+        if (storageFailed) return;
+        storageFailed = true;
+        record(rangeEvidence(source, frameSequence, PylonRangeRejection::Reason::StorageRefused,
+            minimumRowBytes, source.coordinateStride, requestedBytes));
+    };
+    const auto fillScalarImage = [&](const BlazeScalarSource& scalar, const BlazeImagePlan& plan,
+                                     std::optional<GraphicsFrameBuilder::Image>& handle) {
+        if (!handle) return;
+        std::uint8_t* const destination = handle->data();
+        if (!destination) { recordStorage(); return; }
+        CameraAdapterDetail::copyPackedRows(destination, plan.rowBytes,
+            static_cast<std::size_t>(plan.height), scalar.data, scalar.readableBytes, scalar.stride);
+        if (hasRange && plan.width == source.width && plan.height == source.height) {
+            auto& descriptor = handle->descriptor();
             descriptor.registration = GraphicsImageRegistration::RegisteredToRange;
             descriptor.registeredResourceId = "range";
         }
-        return true;
     };
-    if ((intensityImage && !appendImage(source.intensity, intensityLayout, "image", "Intensity"))
-        || (confidenceImage && !appendImage(source.confidence, confidenceLayout, "confidence", "Confidence"))
-        || (rawRangeImage && !appendImage(source.rawRange, rawRangeLayout, "range-raw", "Range")))
-        return std::nullopt;
-    if (!hasRange) {
-        auto published = std::move(builder).publish();
-        if (!published) { if (storageError) *storageError = published.error(); return std::nullopt; }
-        return std::move(published).value();
-    }
-    GraphicsRangeFrameWriter writer(builder, layout);
-    if (!writer.isValid())
-    {
-        using Reason = PylonRangeRejection::Reason;
-        Reason reason = Reason::InvalidLayout;
-        switch (writer.failure())
-        {
-        case GraphicsRangeFrameWriterFailure::InvalidDimensions:
-            reason = Reason::InvalidDimensions; break;
-        case GraphicsRangeFrameWriterFailure::SizeLimitExceeded:
-            reason = Reason::SizeLimitExceeded; break;
-        case GraphicsRangeFrameWriterFailure::StorageRefused:
-            reason = Reason::StorageRefused; break;
-        case GraphicsRangeFrameWriterFailure::None:
-            break;
-        }
-        if (storageError && reason == Reason::StorageRefused) *storageError = GraphicsFrameError::Allocation;
-        record(rangeEvidence(source, frameSequence, reason,
-            minimumRowBytes, source.coordinateStride, writer.blockBytes()));
-        return std::nullopt;
-    }
+    if (intensityImage) fillScalarImage(source.intensity, intensityLayout, intensityHandle);
+    if (confidenceImage) fillScalarImage(source.confidence, confidenceLayout, confidenceHandle);
+    if (rawRangeImage) fillScalarImage(source.rawRange, rawRangeLayout, rawHandle);
+    if (storageFailed) return false;
+    if (!hasRange) return intensityImage || confidenceImage || rawRangeImage;
 
-    float* const xValues = writer.xData();
-    float* const yValues = writer.yData();
-    float* const zValues = writer.zData();
-    std::uint8_t* const mask = writer.validMaskData();
-    std::uint8_t* const rgb = writer.rgbData();
+    float* const xValues = rangeHandle->x();
+    float* const yValues = rangeHandle->y();
+    float* const zValues = rangeHandle->z();
+    std::uint8_t* const mask = rangeHandle->validMask();
+    std::uint8_t* const rgb = rangeHandle->rgb();
+    if (!xValues || !yValues || !zValues) { recordStorage(); return false; }
     for (std::size_t y = 0; y < height; ++y)
     {
         for (std::size_t x = 0; x < width; ++x)
         {
-            const std::size_t index = orientedIndex(x, y, width, height, options);
+            const std::size_t index = y * width + x;
             const Coord3DPoint point = boundedPoint(source, x, y);
             const bool valid = isFinitePoint(point);
-            const float worldY = options.rotatePointCloudAroundX180 ? -point.y : point.y;
 
             xValues[index] = point.x;
-            yValues[index] = worldY;
+            yValues[index] = point.y;
             zValues[index] = point.z;
             if (mask != nullptr)
             {
                 mask[index] = valid ? 1U : 0U;
             }
-            if (rgb != nullptr)
+            if (rgb != nullptr && pointColorSource)
             {
                 const auto scalar = boundedScalar(*pointColorSource, x, y);
                 const std::uint8_t gray = static_cast<std::uint8_t>(
@@ -556,29 +490,17 @@ std::optional<GraphicsFrame> buildBlazeFrame(
 
     if (includeIntensity)
     {
-        writeScalarComponent(source.intensity, width, height, writer.intensityData(), options);
+        writeScalarComponent(source.intensity, width, height, rangeHandle->intensity());
     }
     if (includeConfidence)
     {
-        writeScalarComponent(source.confidence, width, height, writer.confidenceData(), options);
+        writeScalarComponent(source.confidence, width, height, rangeHandle->confidence());
     }
 
-    // The description strings live in a per-thread frame, so a warm producer assigns none per frame.
-    thread_local RangeFrame frame;
-    struct ReleaseSpans {
-        RangeFrame& value;
-        ~ReleaseSpans() {
-            value.xValues = {}; value.yValues = {}; value.zValues = {}; value.validMask = {};
-            value.intensity = {}; value.confidence = {}; value.rgb = {};
-        }
-    } releaseSpans{frame};
-    const RangeFrame taken = writer.takeFrame();
-    frame.width = taken.width; frame.height = taken.height;
-    frame.xValues = taken.xValues; frame.yValues = taken.yValues; frame.zValues = taken.zValues;
-    frame.validMask = taken.validMask; frame.intensity = taken.intensity; frame.confidence = taken.confidence;
-    frame.rgb = taken.rgb;
+    // The builder has no range initial-view setter; the host default view applies.
+    builder.metadata().sourceName = "Basler blaze";
+    RangeFrame& frame = **rangeHandle;
     frame.lengthUnit = GraphicsLengthUnit::Millimeter;
-    frame.zScale = options.rotatePointCloudAroundX180 ? -1.0 : 1.0;
     frame.xyCoordinateMode = RangeFrameXYCoordinateMode::ExplicitXY;
     const auto describe = [](MeasurementFieldDescriptor& field, const char* id, const char* name,
                              const char* unit, const MeasurementValueDomain domain, const std::uint8_t bits) {
@@ -594,60 +516,53 @@ std::optional<GraphicsFrame> buildBlazeFrame(
     describe(frame.confidenceField, "basler.blaze.confidence", "Confidence", "",
              MeasurementValueDomain::Native, frame.confidenceBits);
     frame.sensorType.assign("Basler blaze");
-
-    auto& scene = builder.content();
-    scene.metadata.sourceName = "Basler blaze";
-    if (frame.isValid())
-    {
-        scene.addRange("range", frame, "Range", "primary");
-        scene.ranges.back().initialView = blazeInitialView(1.0);
-    }
-
-    if (!scene.isValid())
-    {
-        record(rangeEvidence(
-            source, frameSequence, PylonRangeRejection::Reason::InvalidLayout, minimumRowBytes));
-        return std::nullopt;
-    }
-
-    if (cancelled && cancelled->load(std::memory_order_acquire)) {
-        if (storageError) *storageError = GraphicsFrameError::Disconnected;
-        return std::nullopt;
-    }
-    auto published = std::move(builder).publish();
-    if (!published)
-    {
-        if (storageError) *storageError = published.error();
-        record(rangeEvidence(
-            source, frameSequence, PylonRangeRejection::Reason::StorageRefused, minimumRowBytes));
-        return std::nullopt;
-    }
-    return std::move(published).value();
+    return true;
 }
 
 } // namespace
 
-std::optional<GraphicsFrame> BlazeGraphicsFrameAdapter::convertSource(
-    const BlazeRangeSource& source, const GraphicsFrameRequest& request,
-    GraphicsFrameContextSource& contextSource, const std::uint64_t frameSequence,
-    std::optional<PylonRangeRejection>* rejection, PylonFrameAnomalies* anomalies) const
+bool BlazeGraphicsFrameAdapter::convertSourceToBuilder(
+    const BlazeRangeSource& source,
+    const GraphicsFrameRequest& request,
+    GraphicsFrameBuilder& builder,
+    const CameraCaptureFacts* capture,
+    std::uint64_t frameSequence,
+    std::optional<PylonRangeRejection>* rejection,
+    PylonFrameAnomalies* anomalies) const
 {
-    return buildBlazeFrame(source, blazeFrameOptionsFromRequest(request), contextSource,
-                           frameSequence, rejection, nullptr, nullptr, anomalies);
+    return buildBlazeToBuilder(source, request, builder, capture, frameSequence, rejection, anomalies);
 }
 
-std::optional<GraphicsFrame> BlazeGraphicsFrameAdapter::convertGraphicsFrame(
-    const Pylon::CPylonDataContainer& container,
+std::optional<GraphicsFrame> BlazeGraphicsFrameAdapter::convertSource(
+    const BlazeRangeSource& source,
     const GraphicsFrameRequest& request,
     GraphicsFrameContextSource& contextSource,
-    const std::uint64_t frameSequence,
+    std::uint64_t frameSequence,
     std::optional<PylonRangeRejection>* rejection,
-    GraphicsFrameError* storageError,
-    const std::atomic<bool>* cancelled, PylonFrameAnomalies* anomalies) const
+    PylonFrameAnomalies* anomalies,
+    const CameraCaptureFacts* capture) const
 {
+    GraphicsFrameBuilder builder(contextSource);
+    if (!convertSourceToBuilder(source, request, builder, capture, frameSequence, rejection, anomalies))
+        return std::nullopt;
+    auto published = builder.publish();
+    if (!published) return std::nullopt;
+    return std::move(published).value();
+}
+
+bool BlazeGraphicsFrameAdapter::convertGraphicsFrameToBuilder(
+    const Pylon::CPylonDataContainer& container,
+    const GraphicsFrameRequest& request,
+    GraphicsFrameBuilder& builder,
+    const CameraCaptureFacts* capture,
+    std::uint64_t frameSequence,
+    std::optional<PylonRangeRejection>* rejection,
+    PylonFrameAnomalies* anomalies) const
+{
+    auto effectiveRejection = rejection;
     if (!hasGraphicsFrameComponent(request.components, GraphicsFrameComponent::Range)
         && !hasGraphicsFrameComponent(request.components, GraphicsFrameComponent::PointCloud))
-        rejection = nullptr;
+        effectiveRejection = nullptr;
     struct Parts {
         Pylon::CPylonDataComponent range, intensity, confidence;
         std::uint32_t rangeIndex = (std::numeric_limits<std::uint32_t>::max)();
@@ -670,9 +585,8 @@ std::optional<GraphicsFrame> BlazeGraphicsFrameAdapter::convertGraphicsFrame(
     };
     const auto& reference = hasData(range) ? range : hasData(parts.intensity) ? parts.intensity : parts.confidence;
     if (!hasData(reference)) {
-        recordRangeRejection(rejection, rangeEvidence({}, frameSequence, PylonRangeRejection::Reason::MissingRange));
-        if (storageError) *storageError = GraphicsFrameError::InvalidInput;
-        return std::nullopt;
+        recordRangeRejection(effectiveRejection, rangeEvidence({}, frameSequence, PylonRangeRejection::Reason::MissingRange));
+        return false;
     }
     auto width = static_cast<std::size_t>(reference.GetWidth());
     auto height = static_cast<std::size_t>(reference.GetHeight());
@@ -683,8 +597,7 @@ std::optional<GraphicsFrame> BlazeGraphicsFrameAdapter::convertGraphicsFrame(
     if (degenerate) {
         // Unusable declared extents: the reference part is published as one raw row and counted.
         if (reference.GetDataSize() > intMax) {
-            if (storageError) *storageError = GraphicsFrameError::Capacity;
-            return std::nullopt;
+            return false;
         }
         width = reference.GetDataSize(); height = 1U;
         auto evidence = rangeEvidence({}, frameSequence, PylonRangeRejection::Reason::InvalidDimensions);
@@ -692,7 +605,7 @@ std::optional<GraphicsFrame> BlazeGraphicsFrameAdapter::convertGraphicsFrame(
             : hasData(parts.intensity) ? parts.intensityIndex : parts.confidenceIndex;
         evidence.readableBytes = reference.GetDataSize();
         if (anomalies) anomalies->add(evidence);
-        recordRangeRejection(rejection, evidence);
+        recordRangeRejection(effectiveRejection, evidence);
     }
     source.width = static_cast<int>(width); source.height = static_cast<int>(height);
     if (hasData(range)) {
@@ -712,7 +625,7 @@ std::optional<GraphicsFrame> BlazeGraphicsFrameAdapter::convertGraphicsFrame(
             source.rawRange = {source.coordinates, source.coordinateStride, source.rangePixelType, source.coordinateReadableBytes};
         }
     } else {
-        recordRangeRejection(rejection, rangeEvidence(source, frameSequence, PylonRangeRejection::Reason::MissingRange));
+        recordRangeRejection(effectiveRejection, rangeEvidence(source, frameSequence, PylonRangeRejection::Reason::MissingRange));
     }
     if (const auto intensity = scalarComponentSource(parts.intensity, width, height)) {
         source.intensity = *intensity; source.intensity.partIndex = parts.intensityIndex; source.hasIntensity = true;
@@ -720,6 +633,5 @@ std::optional<GraphicsFrame> BlazeGraphicsFrameAdapter::convertGraphicsFrame(
     if (const auto confidence = scalarComponentSource(parts.confidence, width, height)) {
         source.confidence = *confidence; source.confidence.partIndex = parts.confidenceIndex; source.hasConfidence = true;
     }
-    return buildBlazeFrame(source, blazeFrameOptionsFromRequest(request), contextSource,
-                           frameSequence, rejection, storageError, cancelled, anomalies);
+    return buildBlazeToBuilder(source, request, builder, capture, frameSequence, effectiveRejection, anomalies);
 }
