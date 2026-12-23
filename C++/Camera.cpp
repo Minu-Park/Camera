@@ -352,7 +352,42 @@ bool Camera::open(const string& cameraName, std::string* errorOut){
     return openLocked(cameraName, false, errorOut);
 }
 
+bool Camera::open(const Pylon::CDeviceInfo& deviceInfo, std::string* errorOut)
+{
+    if (errorOut) errorOut->clear();
+    std::lock_guard<std::mutex> featureLifecycle(_featureLifecycleMutex);
+    Pylon::IPylonDevice* device = nullptr;
+    try{
+        device = _system->createDevice(deviceInfo);
+    }catch(const GenericException &e){
+        if (errorOut) *errorOut = e.GetDescription();
+        CameraSystem::syslog(e.GetDescription(), true);
+        return false;
+    }catch(const std::exception &e){
+        if (errorOut) *errorOut = e.what();
+        CameraSystem::syslog(e.what(), true);
+        return false;
+    }
+    return openAttached(device, errorOut);
+}
+
 bool Camera::openLocked(const string& cameraName, bool exactIdentity, std::string* errorOut){
+    Pylon::IPylonDevice* device = nullptr;
+    try{
+        device = _system->createDevice(cameraName, exactIdentity);
+    }catch(const GenericException &e){
+        if (errorOut) *errorOut = e.GetDescription();
+        CameraSystem::syslog(e.GetDescription(), true);
+        return false;
+    }catch(const std::exception &e){
+        if (errorOut) *errorOut = e.what();
+        CameraSystem::syslog(e.what(), true);
+        return false;
+    }
+    return openAttached(device, errorOut);
+}
+
+bool Camera::openAttached(Pylon::IPylonDevice* device, std::string* errorOut){
     const auto cleanupFailedOpen = [this]{
         try{
             requestStop();
@@ -380,8 +415,8 @@ bool Camera::openLocked(const string& cameraName, bool exactIdentity, std::strin
     try{
         _deviceAvailable.store(false, std::memory_order_release);
         clearNodeEventHandlers();
-        CameraSystem::syslog("Try to open " + (cameraName.empty() ? "any one of the cameras on this system" : cameraName) + ".");
-        _currentCamera.Attach(_system->createDevice(cameraName, exactIdentity), Cleanup_Delete);
+        CameraSystem::syslog("Try to open the selected camera.");
+        _currentCamera.Attach(device, Cleanup_Delete);
         _currentCamera.Open();
         if(_currentCamera.IsOpen()){
             markOpened(_currentCamera);
@@ -645,7 +680,7 @@ void Camera::configureStereoMiniStream(GenApi::INodeMap& nodeMap)
     _scene3DProfile = std::move(profile);
 }
 
-bool Camera::grab(const size_t frames, GrabFinished finished){
+bool Camera::grab(const size_t frames, GrabRunFinished finished){
     try{
         if(!isOpened()) return false;
         if(_isRunning.load(std::memory_order_acquire)) return false;
@@ -689,6 +724,7 @@ bool Camera::grab(const size_t frames, GrabFinished finished){
             std::size_t slowCallbackCount = 0;
             std::size_t delivered = 0;
             std::size_t failedResults = 0;
+            std::string failureReason;
             try{
                 CGrabResultPtr grabResult;
 
@@ -777,11 +813,20 @@ bool Camera::grab(const size_t frames, GrabFinished finished){
                     }
                 }
             }catch(const GenericException &e){
+                failureReason = e.GetDescription();
                 CameraSystem::syslog(e.GetDescription(),true);
             }catch(const std::exception &e){
+                failureReason = e.what();
                 CameraSystem::syslog(e.what(),true);
             }catch(...){
+                failureReason = "Unknown exception in Camera::grab thread.";
                 CameraSystem::syslog("Unknown exception in Camera::grab thread.", true);
+            }
+            const bool targetReached = _frameTarget.load(std::memory_order_acquire) != 0
+                && delivered >= _frameTarget.load(std::memory_order_acquire);
+            const bool stoppedByRequest = targetReached || !_isRunning.load(std::memory_order_acquire);
+            if(failureReason.empty() && !stoppedByRequest){
+                failureReason = "Camera stopped grabbing.";
             }
             _isRunning.store(false, std::memory_order_release);
             try{
@@ -804,7 +849,7 @@ bool Camera::grab(const size_t frames, GrabFinished finished){
                 + ", slowCallbacks=" + std::to_string(slowCallbackCount) + ".");
             if (finished) {
                 try {
-                    finished(delivered);
+                    finished(delivered, stoppedByRequest, failureReason);
                 } catch (...) {
                     CameraSystem::syslog("[WARN] Grab completion callback failed.", true);
                 }
@@ -831,10 +876,18 @@ bool Camera::grab(const size_t frames, GrabFinished finished){
 
 CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction action)
 {
-    return startAcquisition(action, {});
+    return startAcquisition(action, GrabRunFinished{});
 }
 
 CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction action, GrabFinished finished)
+{
+    const GrabRunFinished detail = [finished = std::move(finished)](const std::size_t delivered, bool, const std::string&) {
+        if (finished) finished(delivered);
+    };
+    return startAcquisition(action, std::move(detail));
+}
+
+CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction action, GrabRunFinished finished)
 {
     CameraAcquisitionStart result;
     if (!isOpened()) {
@@ -1060,6 +1113,21 @@ PylonScene3DProfile Camera::scene3DProfile() const
     return _scene3DProfile;
 }
 
+Camera::CallbackId Camera::registerDeviceRemovedCallback(DeviceRemovedCallback cb)
+{
+    return registerCallback(_removedCallbackMutex, _removedCallbacks, _nextRemovedCallbackId, std::move(cb));
+}
+
+bool Camera::deregisterDeviceRemovedCallback(const CallbackId id)
+{
+    return deregisterCallback(_removedCallbackMutex, _removedCallbacks, id);
+}
+
+void Camera::clearDeviceRemovedCallbacks()
+{
+    clearCallbacks(_removedCallbackMutex, _removedCallbacks);
+}
+
 Camera::CallbackId Camera::registerNodeUpdatedCallback(NodeCallback cb)
 {
     return registerCallback(_nodeCallbackMutex, _nodeCallbacks, _nextNodeCallbackId, std::move(cb));
@@ -1132,6 +1200,7 @@ void Camera::OnCameraDeviceRemoved(CInstantCamera &camera){
     CameraSystem::syslog(from + " removed physically.");
     dispatchCallbacks(_statusMutex, _statusObservers, GrabbingStatus, false);
     dispatchCallbacks(_statusMutex, _statusObservers, ConnectionStatus, false);
+    dispatchCallbacks(_removedCallbackMutex, _removedCallbacks, cameraName);
 }
 
 void Camera::OnGrabStarted(CInstantCamera &camera){

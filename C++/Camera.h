@@ -116,6 +116,12 @@ public:
      * @param errorOut When non-null, cleared on entry and filled with the SDK exception detail on failure.
      */
     bool open(const std::string& cameraName="", std::string* errorOut = nullptr);
+    /**
+     * @brief Opens one enumerated device by its copied enumeration identity.
+     * @param deviceInfo Enumeration identity from a caller-owned device search.
+     * @param errorOut When non-null, cleared on entry and filled with the SDK exception detail on failure.
+     */
+    bool open(const Pylon::CDeviceInfo& deviceInfo, std::string* errorOut = nullptr);
     bool isOpened() const;
     void close();
     std::string getConnectedCameraName() const;
@@ -139,6 +145,23 @@ public:
      */
     CameraConnectionOutcome controlConnection(bool connect, const std::string& deviceId, std::uint64_t expectedGeneration,
         CameraConnectionState* result, std::string* errorOut = nullptr);
+
+    /** @brief Reports one grab worker ending, why it ended, and whether a stop was requested. */
+    using GrabRunFinished = std::function<void(std::size_t delivered, bool stoppedByRequest, const std::string& reason)>;
+    /** @brief Receives a physical-removal notification with the connected camera name. */
+    using DeviceRemovedCallback = std::function<void(const std::string& cameraName)>;
+    /**
+     * @brief Registers a callback for physical removal of the connected camera.
+     * @return Callback identifier that can be passed to `deregisterDeviceRemovedCallback()`.
+     */
+    CallbackId registerDeviceRemovedCallback(DeviceRemovedCallback cb);
+    /**
+     * @brief Removes a previously registered removal callback.
+     * @return `true` if the callback existed and was removed.
+     */
+    bool deregisterDeviceRemovedCallback(CallbackId id);
+    /** @brief Removes every registered removal callback. */
+    void clearDeviceRemovedCallbacks();
 
     using GrabCallback = std::function<void(const CPylonImage&, size_t frame, const CameraCaptureFacts& facts)>;
     /** @brief Receives the delivered frame count after one grab worker ends. */
@@ -191,6 +214,11 @@ public:
      * @note A refused start does not call @p finished.
      */
     CameraAcquisitionStart startAcquisition(CameraAcquisitionAction action, GrabFinished finished);
+    /**
+     * @brief Starts the action and reports how its grab worker ended.
+     * @param finished Called once on the grab worker; may be empty. A refused start does not call it.
+     */
+    CameraAcquisitionStart startAcquisition(CameraAcquisitionAction action, GrabRunFinished finished);
     /** @brief Copies cached Single availability without an SDK wait. */
     [[nodiscard]] CameraAcquisitionCapabilities acquisitionCapabilities() const;
     /** @brief Refreshes the cached Single availability through the existing feature admission. */
@@ -245,6 +273,8 @@ private:
     std::string _connectedDeviceId;
     /** @brief Shares SDK setup behind the existing lifecycle lock. */
     bool openLocked(const std::string& cameraName, bool exactIdentity = false, std::string* errorOut = nullptr);
+    /** @brief Attaches and opens one created device; the caller holds the lifecycle lock. */
+    bool openAttached(Pylon::IPylonDevice* device, std::string* errorOut = nullptr);
     /** @brief Shares SDK teardown and reports failure behind the existing lifecycle lock. */
     bool closeLocked(std::string* errorOut = nullptr);
     /** @brief Stops acquisition without re-observing features; the caller holds the lifecycle lock. */
@@ -273,6 +303,10 @@ private:
     std::unordered_map<size_t, NodeCallback> _nodeCallbacks;
     std::atomic<size_t> _nextNodeCallbackId{1};
 
+    std::mutex _removedCallbackMutex;
+    std::unordered_map<size_t, DeviceRemovedCallback> _removedCallbacks;
+    std::atomic<size_t> _nextRemovedCallbackId{1};
+
     std::atomic<size_t> _frameSeq{0};
     std::atomic<size_t> _frameTarget{0};
     std::atomic<size_t> _grabErrorCount{0};
@@ -292,7 +326,7 @@ private:
      * @param finished Called once on the grab worker with the delivered count.
      * @return `true` when the grab worker started.
      */
-    bool grab(size_t frames, GrabFinished finished);
+    bool grab(size_t frames, GrabRunFinished finished);
     /** @brief Writes AcquisitionMode and refreshes the cached Single availability. */
     bool writeAcquisitionMode(const std::string& desired, std::string* previous,
         std::string* current, std::string* reason);

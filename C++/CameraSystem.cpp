@@ -77,6 +77,16 @@ void reportEmptyDiscovery(CTlFactory& factory)
 
 } // namespace
 
+std::string CameraSystem::emptyDiscoveryMessage()
+{
+    PylonDiscoveryEnvironment environment(CTlFactory::GetInstance());
+    return CameraDiscoveryDiagnostics::emptyDiscoveryMessage(environment);
+}
+
+namespace {
+
+} // namespace
+
 CameraSystem::CameraSystem() : CameraSystem(DeviceEnumerator{}) {}
 
 CameraSystem::CameraSystem(DeviceEnumerator deviceEnumerator)
@@ -487,6 +497,12 @@ IPylonDevice* CameraSystem::createDevice(const string &cameraName, bool exactIde
     }
 
     throw std::runtime_error("Camera device not found in cached list: " + cameraName);
+}
+
+IPylonDevice* CameraSystem::createDevice(const CDeviceInfo &deviceInfo)
+{
+    if (!_tlFactory) throw std::runtime_error("Pylon is not initialized.");
+    return _tlFactory->CreateDevice(deviceInfo);
 }
 
 void CameraSystem::syslog(const string &message, const bool warning)

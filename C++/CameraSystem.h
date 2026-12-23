@@ -54,6 +54,10 @@ public:
     void removeCamera(Camera* camera);
     Camera* getCamera(int allottedNumber) const;
     IPylonDevice *createDevice(const std::string &cameraName="", bool exactIdentity = false);
+    /** @brief Creates one device from a caller-owned enumeration identity. */
+    IPylonDevice *createDevice(const CDeviceInfo &deviceInfo);
+    /** @brief Composes the zero-device diagnostic from the live pylon environment. */
+    static std::string emptyDiscoveryMessage();
 
     static void syslog(const std::string &message, bool warning=false);
 
