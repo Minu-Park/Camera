@@ -335,3 +335,4 @@ void CameraSystem::syslog(const string &message, const bool warning)
     if(!warning) cout << "[Camera System] " << message << endl;
     else cerr << "[Camera System] " << message << endl;
 }
+
