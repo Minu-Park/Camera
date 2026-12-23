@@ -475,9 +475,9 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
     endif()
 
     # Vendor runtime payload staged below the package runtime directory. The
-    # plugin finds these directories again at load time for the GenTL producer
-    # search path; see the plugin constructor.
+    # manifest carries the GenTL producer search path as GENICAM_GENTL64_PATH.
     set(camera_plugin_runtime_files)
+    set(camera_plugin_has_stereo_mini OFF)
     if(APPLE)
         if("${camera_pylon_macos_framework}" STREQUAL ""
            OR NOT IS_DIRECTORY "${camera_pylon_macos_framework}")
@@ -499,7 +499,7 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
                 "'${PLAYGROUND_LOCAL_PYLON_RUNTIME_DIR}'. "
                 "Set PLAYGROUND_LOCAL_PYLON_RUNTIME_DIR.")
         endif()
-        set(camera_plugin_payload_dir "${CMAKE_CURRENT_BINARY_DIR}/plugin-runtime-payload/pylon-runtime")
+        set(camera_plugin_payload_dir "${CMAKE_CURRENT_BINARY_DIR}/plugin-runtime-payload")
         file(REMOVE_RECURSE "${camera_plugin_payload_dir}")
         file(MAKE_DIRECTORY "${camera_plugin_payload_dir}")
         # CXP is owned by FramegrabberPlugin. Exclude pylonCXP so Camera cannot
@@ -519,7 +519,14 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
             PATTERN "*Editor*" EXCLUDE
             PATTERN "*glew*" EXCLUDE
         )
-        list(APPEND camera_plugin_runtime_files "${camera_plugin_payload_dir}")
+        # Stage the payload entries themselves, so DLLs land in runtime/ and every
+        # payload subdirectory (DataProcessingPluginsB, stereo-mini, ...) becomes a
+        # library directory of its own, as in the old package layout.
+        file(GLOB camera_plugin_runtime_files LIST_DIRECTORIES true
+            "${camera_plugin_payload_dir}/*")
+        if(IS_DIRECTORY "${camera_plugin_payload_dir}/stereo-mini")
+            set(camera_plugin_has_stereo_mini ON)
+        endif()
     elseif(UNIX)
         set(camera_linux_pylon_lib_dir "")
         foreach(candidate
@@ -531,6 +538,11 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
         endforeach()
         if(camera_linux_pylon_lib_dir)
             file(GLOB camera_plugin_runtime_files "${camera_linux_pylon_lib_dir}/*.so*")
+            if(IS_DIRECTORY "${camera_linux_pylon_lib_dir}/stereo-mini")
+                list(APPEND camera_plugin_runtime_files
+                    "${camera_linux_pylon_lib_dir}/stereo-mini")
+                set(camera_plugin_has_stereo_mini ON)
+            endif()
         else()
             message(WARNING
                 "[Camera] Basler Pylon library directory not found on Linux. "
@@ -538,14 +550,24 @@ if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
         endif()
     endif()
 
+    set(camera_plugin_environment)
+    if(camera_plugin_runtime_files)
+        list(APPEND camera_plugin_environment "GENICAM_GENTL64_PATH=runtime")
+        if(camera_plugin_has_stereo_mini)
+            list(APPEND camera_plugin_environment "GENICAM_GENTL64_PATH=runtime/stereo-mini")
+        endif()
+    endif()
+
     playground_add_device_plugin(CameraPlugin
         ID camera
         NAME "Camera"
+        SUBTITLE "Basler pylon"
         VERSION ${PROJECT_VERSION}
         DESCRIPTION "Discover and configure Basler cameras, and acquire 2D images and supported 3D payloads."
         SOURCES Utility/PlaygroundAdapter/Plugin/CameraPlugin.cpp
         LIBRARIES Camera::PlaygroundAdapter
         RUNTIME_FILES ${camera_plugin_runtime_files}
+        ENVIRONMENT ${camera_plugin_environment}
         ICON "${CMAKE_CURRENT_SOURCE_DIR}/Utility/PlaygroundAdapter/Plugin/icon.png"
         SUPPORTS_3D
     )
