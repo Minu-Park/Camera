@@ -497,8 +497,6 @@ bool buildBlazeToBuilder(
         writeScalarComponent(source.confidence, width, height, rangeHandle->confidence());
     }
 
-    // The builder has no range initial-view setter; the host default view applies.
-    builder.metadata().sourceName = "Basler blaze";
     RangeFrame& frame = **rangeHandle;
     frame.lengthUnit = GraphicsLengthUnit::Millimeter;
     frame.xyCoordinateMode = RangeFrameXYCoordinateMode::ExplicitXY;
@@ -516,6 +514,12 @@ bool buildBlazeToBuilder(
     describe(frame.confidenceField, "basler.blaze.confidence", "Confidence", "",
              MeasurementValueDomain::Native, frame.confidenceBits);
     frame.sensorType.assign("Basler blaze");
+    InitialView3D view;
+    view.lookDirection = {0.0, 0.0, 1.0};
+    view.viewUp = {0.0, -1.0, 0.0};
+    view.parallelProjection = false;
+    view.distanceScale = 1.0;
+    rangeHandle->initialView() = view;
     return true;
 }
 

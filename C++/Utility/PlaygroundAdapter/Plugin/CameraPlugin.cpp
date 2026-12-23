@@ -204,7 +204,6 @@ private:
         bool found = false;
         try {
             accessed = _camera->accessFeatures([&](GenApi::INodeMap& map, std::uint64_t) {
-                accessed = true;
                 auto* node = map.GetNode(name.c_str());
                 if (!node) return;
                 found = true;
@@ -403,11 +402,9 @@ private:
             deliver(builder.publish());
         } catch (const std::exception& exception) {
             if (_cancelled.load(std::memory_order_acquire)) return;
-            log(LogLevel::Warning, std::string("Camera frame conversion failed: ") + exception.what());
             frameFailed(std::string("Camera frame conversion failed: ") + exception.what());
         } catch (...) {
             if (_cancelled.load(std::memory_order_acquire)) return;
-            log(LogLevel::Warning, "Camera frame conversion failed with an unknown exception.");
             frameFailed("Camera frame conversion failed with an unknown exception.");
         }
     }
@@ -450,11 +447,9 @@ private:
             deliver(builder.publish());
         } catch (const std::exception& exception) {
             if (_cancelled.load(std::memory_order_acquire)) return;
-            log(LogLevel::Warning, std::string("Camera frame conversion failed: ") + exception.what());
             frameFailed(std::string("Camera frame conversion failed: ") + exception.what());
         } catch (...) {
             if (_cancelled.load(std::memory_order_acquire)) return;
-            log(LogLevel::Warning, "Camera frame conversion failed with an unknown exception.");
             frameFailed("Camera frame conversion failed with an unknown exception.");
         }
     }

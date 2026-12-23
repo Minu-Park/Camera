@@ -761,7 +761,6 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     if (!plan.image.present && plan.range.kind == StereoRangeKind::None) return false;
     if (isCancelled(cancelled)) return false;
     applyFrameId(builder, capture);
-    builder.metadata().sourceName = ace ? "Basler Stereo ace" : "Basler Stereo mini";
     std::optional<GraphicsFrameBuilder::Image> imageHandle, rawHandle;
     if (plan.image.present) {
         imageHandle = addStereoImage(builder, plan.image, parts.intensity, "image", "Image", capture, frameSequence);
@@ -835,7 +834,6 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     if (range.rgb)
         fillRgb(intensityPart, intensityStride, sourceWidth, sourceHeight,
                 range.width, range.height, rangeHandle->rgb());
-    // The builder has no range initial-view setter; the host default view applies.
     RangeFrame& frame = **rangeHandle;
     frame.lengthUnit = GraphicsLengthUnit::Millimeter;
     frame.xyCoordinateMode = RangeFrameXYCoordinateMode::ExplicitXY;
@@ -855,6 +853,14 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     if (range.intensity) {
         frame.intensityBits = intensityPart.pixelType == Pylon::PixelType_Mono8 ? 8U : 16U;
         frame.intensityField.bitsPerSample = frame.intensityBits;
+    }
+    if (!ace) {
+        InitialView3D view;
+        view.lookDirection = {0.0, 0.0, 1.0};
+        view.viewUp = {0.0, -1.0, 0.0};
+        view.parallelProjection = false;
+        view.distanceScale = 1.15;
+        rangeHandle->initialView() = view;
     }
     if (profile.colorRegisteredToRange && plan.image.present && imageHandle) {
         auto& descriptor = imageHandle->descriptor();

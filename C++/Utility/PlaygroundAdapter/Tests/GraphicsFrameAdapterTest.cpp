@@ -761,6 +761,15 @@ int main()
                 const auto out = run(parts, 200U, stereo);
                 assert(out.frame && out.frame->hasImage() && out.frame->hasRangeFrame());
                 assert(out.anomalies.count == 0U && !out.first);
+                const auto& rangeView = out.frame->ranges().front().initialView;
+                if (ace) {
+                    assert(!rangeView.has_value());
+                } else {
+                    assert(rangeView.has_value());
+                    assert(rangeView->lookDirection == (std::array<double, 3>{0.0, 0.0, 1.0}));
+                    assert(rangeView->viewUp == (std::array<double, 3>{0.0, -1.0, 0.0}));
+                    assert(rangeView->distanceScale == 1.15 && !rangeView->parallelProjection);
+                }
             }
             {   // Steady Stereo frames, clean and malformed, allocate nothing after warmup.
                 auto backing = std::make_shared<UncountedLocalBacking>();
@@ -956,6 +965,11 @@ int main()
             == scene->ranges().front().payload.zValues.data());
         assert(storageCalls == 1U && storageBlock != nullptr);
         assert(scene->ranges().size() == 1U && scene->pointClouds().empty());
+        const auto& blazeView = scene->ranges().front().initialView;
+        assert(blazeView.has_value());
+        assert(blazeView->lookDirection == (std::array<double, 3>{0.0, 0.0, 1.0}));
+        assert(blazeView->viewUp == (std::array<double, 3>{0.0, -1.0, 0.0}));
+        assert(blazeView->distanceScale == 1.0 && !blazeView->parallelProjection);
 
         const RangeFrame& range = scene->ranges().front().payload;
         assert(range.width == 2 && range.height == 2);
