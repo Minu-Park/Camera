@@ -453,7 +453,7 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
 endif()
 
 if(CAMERA_BUILD_PLAYGROUND_PLUGIN)
-    if(NOT TARGET Playground::DevicePluginSDK)
+    if(NOT COMMAND playground_add_device_plugin)
         message(FATAL_ERROR
             "[Camera] CAMERA_BUILD_PLAYGROUND_PLUGIN=ON requires the installed "
             "Playground Plugin SDK. Configure with its prefix in CMAKE_PREFIX_PATH."
