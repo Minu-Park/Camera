@@ -957,7 +957,11 @@ int main()
         expected.channels.intensity = true; expected.channels.confidence = true; expected.channels.rgb = true;
         const auto expectedPlan = planGraphicsRangeWrite(expected);
         assert(expectedPlan && frameSource.calls == 1U);
-        assert(frameSource.requestedBytes == expectedPlan.value().totalBytes);
+        // The intensity is an image of its own and a channel of the range, in one block.
+        assert(scene->images().size() == 1U);
+        const std::size_t imageBytes = scene->images().front().payload.pixels.sizeBytes();
+        assert(imageBytes == 2U * 2U * sizeof(std::uint16_t));
+        assert(frameSource.requestedBytes >= expectedPlan.value().totalBytes + imageBytes);
         const GraphicsFrame sharedScene = *scene;
         assert(sharedScene.ranges().front().payload.zValues.data()
             == scene->ranges().front().payload.zValues.data());
@@ -972,7 +976,12 @@ int main()
         const RangeFrame& range = scene->ranges().front().payload;
         assert(range.width == 2 && range.height == 2);
         assert(range.zValues.size() == 4U);
-        assert(range.zValues.data() == reinterpret_cast<const float*>(storageBlock.get()));
+        const auto* const block = storageBlock.get();
+        const auto inBlock = [&](const void* sample) {
+            const auto* const byte = static_cast<const std::uint8_t*>(sample);
+            return byte >= block && byte < block + frameSource.requestedBytes;
+        };
+        assert(inBlock(range.zValues.data()) && inBlock(scene->images().front().payload.data()));
         assert(range.xValues[0] == 1.0F && range.yValues[0] == 2.0F && range.zValues[0] == 3.0F);
         assert(range.xValues[1] == 4.0F && range.yValues[1] == 5.0F && range.zValues[1] == 6.0F);
         assert(range.xValues[2] == 7.0F && range.zValues[2] == 9.0F);
