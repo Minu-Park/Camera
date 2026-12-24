@@ -431,7 +431,7 @@ private:
             std::optional<PylonRangeRejection> rangeRejection;
             PylonFrameAnomalies anomalies;
             const bool added = _adapter.convertGraphicsFrameToBuilder(
-                container, {}, profile, builder, facts, sequence,
+                container, profile, builder, facts, sequence,
                 &imageRejection, &rangeRejection, &_cancelled, &anomalies);
             if (imageRejection) logImageRejection(*imageRejection);
             if (anomalies.count > 0) {

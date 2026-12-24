@@ -52,7 +52,6 @@ public:
     /** Adds one multipart capture (blaze or Stereo) to @p builder. */
     [[nodiscard]] bool convertGraphicsFrameToBuilder(
         const Pylon::CPylonDataContainer& container,
-        const GraphicsFrameRequest& request,
         const PylonScene3DProfile& profile,
         GraphicsFrameBuilder& builder,
         const CameraCaptureFacts& capture = {},
@@ -65,7 +64,6 @@ public:
     /** Fits non-owning Stereo part views into @p builder while their SDK container is retained. */
     [[nodiscard]] bool convertStereoPartsToBuilder(
         const CameraStereoParts& parts,
-        const GraphicsFrameRequest& request,
         const PylonScene3DProfile& profile,
         GraphicsFrameBuilder& builder,
         const CameraCaptureFacts& capture = {},
@@ -97,7 +95,6 @@ public:
     [[nodiscard]] std::optional<GraphicsFrame> convertGraphicsFrame(
         const Pylon::CPylonDataContainer& container,
         const CameraCaptureFacts& capture,
-        const GraphicsFrameRequest& request,
         const PylonScene3DProfile& profile,
         GraphicsFrameContextSource& contextSource,
         std::uint64_t frameSequence = 0U,
@@ -110,7 +107,6 @@ public:
     /** Converts Stereo part views in @p contextSource and publishes the frame. */
     [[nodiscard]] std::optional<GraphicsFrame> convertStereoParts(
         const CameraStereoParts& parts,
-        const GraphicsFrameRequest& request,
         const PylonScene3DProfile& profile,
         GraphicsFrameContextSource& contextSource,
         std::uint64_t frameSequence = 0U,

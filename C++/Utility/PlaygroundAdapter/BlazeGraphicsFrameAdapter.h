@@ -61,7 +61,6 @@ public:
     /** Adds the selected blaze parts to @p builder; the caller publishes it. */
     [[nodiscard]] bool convertSourceToBuilder(
         const BlazeRangeSource& source,
-        const GraphicsFrameRequest& request,
         GraphicsFrameBuilder& builder,
         const CameraCaptureFacts* capture = nullptr,
         std::uint64_t frameSequence = 0U,
@@ -71,7 +70,6 @@ public:
     /** Converts a neutral source view into one frame in @p contextSource. */
     [[nodiscard]] std::optional<GraphicsFrame> convertSource(
         const BlazeRangeSource& source,
-        const GraphicsFrameRequest& request,
         GraphicsFrameContextSource& contextSource,
         std::uint64_t frameSequence = 0U,
         std::optional<PylonRangeRejection>* rejection = nullptr,
@@ -81,7 +79,6 @@ public:
     /** Adds the blaze parts of @p container to @p builder; the caller publishes it. */
     [[nodiscard]] bool convertGraphicsFrameToBuilder(
         const Pylon::CPylonDataContainer& container,
-        const GraphicsFrameRequest& request,
         GraphicsFrameBuilder& builder,
         const CameraCaptureFacts* capture = nullptr,
         std::uint64_t frameSequence = 0U,

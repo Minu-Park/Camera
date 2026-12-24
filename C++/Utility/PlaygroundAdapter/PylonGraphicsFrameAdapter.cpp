@@ -389,7 +389,7 @@ struct StereoPlan
         ? PylonRangeRejection::Reason::MissingCalibration : PylonRangeRejection::Reason::InvalidCalibration;
 }
 
-[[nodiscard]] StereoRangePlan planStereoRange(const CameraStereoPartView& part, const GraphicsFrameRequest& request,
+[[nodiscard]] StereoRangePlan planStereoRange(const CameraStereoPartView& part,
     const PylonScene3DProfile& profile, const bool ace, const StereoImagePlan& intensity,
     const CameraStereoPartView& intensityPart, const StereoReport& report)
 {
@@ -434,34 +434,24 @@ struct StereoPlan
     plan.stride = stereoStride(part, rowBytes);
     if (intensity.present && !intensity.degenerate) {
         const auto imageType = intensityPart.pixelType;
-        plan.intensity = request.includeRangeAuxiliaryChannels
-            && (imageType == Pylon::PixelType_Mono8 || imageType == Pylon::PixelType_Mono16);
-        plan.rgb = request.includePointCloudColors
-            && (imageType == Pylon::PixelType_RGB8packed || imageType == Pylon::PixelType_RGBA8packed);
+        plan.intensity = imageType == Pylon::PixelType_Mono8 || imageType == Pylon::PixelType_Mono16;
+        plan.rgb = imageType == Pylon::PixelType_RGB8packed || imageType == Pylon::PixelType_RGBA8packed;
     }
     diagnoseStereoLayout(report, part, rowBytes, plan.stride, part.height);
     return plan;
 }
 
-/** Plans every selected part; the range part reports first and needs the intensity layout for its channels. */
-[[nodiscard]] StereoPlan planStereo(const StereoParts& parts, const GraphicsFrameRequest& request,
+/** Plans every part; the range part reports first and needs the intensity layout for its channels. */
+[[nodiscard]] StereoPlan planStereo(const StereoParts& parts,
     const PylonScene3DProfile& profile, const bool ace, const StereoReport& report)
 {
     StereoPlan plan;
-    const bool wantsImage = hasGraphicsFrameComponent(request.components, GraphicsFrameComponent::Image);
-    const bool wantsRange = hasGraphicsFrameComponent(request.components, GraphicsFrameComponent::Range);
-    const bool planIntensity = wantsImage
-        || (wantsRange && (request.includeRangeAuxiliaryChannels || request.includePointCloudColors));
     const auto& rangePart = ace ? parts.disparity : parts.range;
-    // Quiet plan first: the range part reports first and needs the intensity layout for its channels.
+    // The first plan of the intensity reports nothing, so that the range part reports first.
     const StereoReport quiet;
-    StereoImagePlan intensity;
-    if (planIntensity)
-        intensity = planStereoImage(parts.intensity, quiet, StereoReport::Reason::MissingData, std::nullopt);
-    if (wantsRange) plan.range = planStereoRange(rangePart, request, profile, ace, intensity, parts.intensity, report);
-    if (planIntensity)
-        (void)planStereoImage(parts.intensity, report, StereoReport::Reason::MissingData, std::nullopt);
-    if (wantsImage && intensity.present) plan.image = intensity;
+    const auto intensity = planStereoImage(parts.intensity, quiet, StereoReport::Reason::MissingData, std::nullopt);
+    plan.range = planStereoRange(rangePart, profile, ace, intensity, parts.intensity, report);
+    plan.image = planStereoImage(parts.intensity, report, StereoReport::Reason::MissingData, std::nullopt);
     return plan;
 }
 
@@ -501,7 +491,7 @@ void fillRgb(const CameraStereoPartView& part, const std::size_t stride, const i
     GraphicsFrameBuilder& builder, const StereoImagePlan& plan, const CameraStereoPartView& part,
     const char* id, const char* label, const CameraCaptureFacts& capture, const std::uint64_t frameSequence)
 {
-    auto image = builder.addImage(id, {nullptr, plan.width, plan.height, plan.format}, label, "primary");
+    auto image = builder.addImage(id, plan.width, plan.height, plan.format, label, "primary");
     image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(plan.format);
     image->sourceFormat = static_cast<int>(part.pixelType);
     image->frameSequence = frameSequence;
@@ -618,7 +608,7 @@ bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
         return !isCancelled(cancelled);
     }
     auto image = builder.addImage("image",
-        {nullptr, static_cast<int>(imageWidth), static_cast<int>(imageHeight), format}, "Image");
+        static_cast<int>(imageWidth), static_cast<int>(imageHeight), format, "Image");
     image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(format);
     image->sourceFormat = static_cast<int>(part.pixelType);
     image->frameSequence = frameSequence;
@@ -705,7 +695,7 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
     if (isCancelled(cancelled)) return false;
     applyFrameId(builder, capture);
     auto out = builder.addImage("image",
-        {nullptr, static_cast<int>(image.GetWidth()), static_cast<int>(image.GetHeight()), outputFormat}, "Image");
+        static_cast<int>(image.GetWidth()), static_cast<int>(image.GetHeight()), outputFormat, "Image");
     out->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(outputFormat);
     out->declaredMonoSourceBits = declaredBits;
     out->sourceFormat = static_cast<int>(image.GetPixelType());
@@ -741,7 +731,6 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
 
 bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     const CameraStereoParts& parts,
-    const GraphicsFrameRequest& request,
     const PylonScene3DProfile& profile,
     GraphicsFrameBuilder& builder,
     const CameraCaptureFacts& capture,
@@ -756,8 +745,8 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     }
     StereoReport report;
     report.first = rangeRejection; report.list = anomalies; report.sequence = frameSequence;
-    const StereoPlan plan = planStereo(parts, request, profile, ace, report);
-    // Nothing is published only when every selected part is empty.
+    const StereoPlan plan = planStereo(parts, profile, ace, report);
+    // Nothing is published only when every part is empty.
     if (!plan.image.present && plan.range.kind == StereoRangeKind::None) return false;
     if (isCancelled(cancelled)) return false;
     applyFrameId(builder, capture);
@@ -872,7 +861,6 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
 
 bool PylonGraphicsFrameAdapter::convertGraphicsFrameToBuilder(
     const Pylon::CPylonDataContainer& container,
-    const GraphicsFrameRequest& request,
     const PylonScene3DProfile& profile,
     GraphicsFrameBuilder& builder,
     const CameraCaptureFacts& capture,
@@ -888,11 +876,11 @@ bool PylonGraphicsFrameAdapter::convertGraphicsFrameToBuilder(
     case PylonScene3DProfile::DeviceFamily::Blaze:
         applyFrameId(builder, capture);
         added = _blazeAdapter.convertGraphicsFrameToBuilder(
-            container, request, builder, &capture, frameSequence, rangeRejection, anomalies);
+            container, builder, &capture, frameSequence, rangeRejection, anomalies);
         break;
     case PylonScene3DProfile::DeviceFamily::StereoMini:
     case PylonScene3DProfile::DeviceFamily::StereoAce:
-        added = convertStereoPartsToBuilder(stereoParts(container), request, profile, builder, capture,
+        added = convertStereoPartsToBuilder(stereoParts(container), profile, builder, capture,
             frameSequence, rangeRejection, cancelled, anomalies);
         break;
     case PylonScene3DProfile::DeviceFamily::Image2D:
@@ -955,7 +943,6 @@ std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertGraphicsImageFram
 std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertGraphicsFrame(
     const Pylon::CPylonDataContainer& container,
     const CameraCaptureFacts& capture,
-    const GraphicsFrameRequest& request,
     const PylonScene3DProfile& profile,
     GraphicsFrameContextSource& contextSource,
     std::uint64_t frameSequence,
@@ -966,14 +953,13 @@ std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertGraphicsFrame(
     PylonFrameAnomalies* anomalies) const
 {
     GraphicsFrameBuilder builder(contextSource);
-    const bool added = convertGraphicsFrameToBuilder(container, request, profile, builder, capture,
+    const bool added = convertGraphicsFrameToBuilder(container, profile, builder, capture,
         frameSequence, imageRejection, rangeRejection, cancelled, anomalies);
     return publishBuilder(builder, added, cancelled, storageError);
 }
 
 std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertStereoParts(
     const CameraStereoParts& parts,
-    const GraphicsFrameRequest& request,
     const PylonScene3DProfile& profile,
     GraphicsFrameContextSource& contextSource,
     std::uint64_t frameSequence,
@@ -983,7 +969,7 @@ std::optional<GraphicsFrame> PylonGraphicsFrameAdapter::convertStereoParts(
     PylonFrameAnomalies* anomalies) const
 {
     GraphicsFrameBuilder builder(contextSource);
-    const bool added = convertStereoPartsToBuilder(parts, request, profile, builder, {}, frameSequence,
+    const bool added = convertStereoPartsToBuilder(parts, profile, builder, {}, frameSequence,
         rangeRejection, cancelled, anomalies);
     return publishBuilder(builder, added, cancelled, storageError);
 }

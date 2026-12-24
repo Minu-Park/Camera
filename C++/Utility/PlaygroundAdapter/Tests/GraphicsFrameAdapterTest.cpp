@@ -372,7 +372,7 @@ static void verifyCompanionRows(const PylonGraphicsFrameAdapter& pylon)
                 CameraStereoParts parts;
                 parts.range = {xyz, sizeof(xyz), 2, 2, sizeof(xyz) / 2, 0, Pylon::PixelType_Coord3D_ABC32f, 0, true, true};
                 parts.intensity = {sdk, row.readable, 2, 2, row.stride, 0, Pylon::PixelType_Mono16, 1, true, true};
-                frame = pylon.convertStereoParts(parts, {}, profile, storage, 301U, nullptr, nullptr, nullptr, &anomalies);
+                frame = pylon.convertStereoParts(parts, profile, storage, 301U, nullptr, nullptr, nullptr, &anomalies);
             } else {
                 BlazeRangeSource source;
                 source.coordinates = reinterpret_cast<const std::uint8_t*>(xyz);
@@ -381,7 +381,7 @@ static void verifyCompanionRows(const PylonGraphicsFrameAdapter& pylon)
                 source.coordinateReadableBytes = sizeof(xyz);
                 source.hasIntensity = true;
                 source.intensity = {sdk, row.stride, Pylon::PixelType_Mono16, row.readable, 2, 2, 1};
-                frame = BlazeGraphicsFrameAdapter{}.convertSource(source, {}, storage, 301U, nullptr, &anomalies);
+                frame = BlazeGraphicsFrameAdapter{}.convertSource(source, storage, 301U, nullptr, &anomalies);
             }
             std::memset(sdk, 0xEE, sizeof(sdk));
             assert(frame && frame->hasRangeFrame() && frame->images().size() == 1U);
@@ -679,14 +679,14 @@ int main()
     GraphicsFrameError emptyError = GraphicsFrameError::None;
     std::optional<PylonRangeRejection> emptyRejection;
     profile.family = PylonScene3DProfile::DeviceFamily::Blaze;
-    assert(!adapter.convertGraphicsFrame(emptyContainer, {}, {}, profile, emptySource, 0U, nullptr,
+    assert(!adapter.convertGraphicsFrame(emptyContainer, {}, profile, emptySource, 0U, nullptr,
         &emptyRejection, &emptyError).has_value());
     for (const auto family : {PylonScene3DProfile::DeviceFamily::StereoMini,
                               PylonScene3DProfile::DeviceFamily::StereoAce}) {
         profile.family = family;
         emptyError = GraphicsFrameError::None;
         emptyRejection.reset();
-        assert(!adapter.convertGraphicsFrame(emptyContainer, {}, {}, profile, emptySource, 0U, nullptr,
+        assert(!adapter.convertGraphicsFrame(emptyContainer, {}, profile, emptySource, 0U, nullptr,
             &emptyRejection, &emptyError).has_value());
         assert(emptySource.calls == 0U);
         assert(emptyError == GraphicsFrameError::InvalidInput);
@@ -720,7 +720,7 @@ int main()
                     : part(rgb, sizeof(rgb), Pylon::PixelType_RGB8packed, 6);
                 BudgetSource budget;
                 GraphicsFrameError error = GraphicsFrameError::None;
-                auto frame = adapter.convertStereoParts(parts, {}, stereo, budget, 100U, nullptr, &error);
+                auto frame = adapter.convertStereoParts(parts, stereo, budget, 100U, nullptr, &error);
                 assert(frame && frame->hasImage() && frame->hasRangeFrame());
                 assert(error == GraphicsFrameError::None && budget.calls == 1U);
                 assert(budget.requested == budget.allocator->used);
@@ -742,7 +742,7 @@ int main()
                                  const PylonScene3DProfile& profileUsed) {
                 Outcome out;
                 BudgetSource budget;
-                out.frame = adapter.convertStereoParts(input, {}, profileUsed, budget, sequence, &out.first,
+                out.frame = adapter.convertStereoParts(input, profileUsed, budget, sequence, &out.first,
                     &out.error, nullptr, &out.anomalies);
                 out.calls = budget.calls;
                 if (out.frame) assert(budget.calls == 1U && budget.requested == budget.allocator->used);
@@ -782,14 +782,14 @@ int main()
                     PylonFrameAnomalies anomalies;
                     for (int i = 0; i < 10; ++i) {
                         anomalies = {};
-                        auto frame = adapter.convertStereoParts(*input, {}, stereo, tracked, i, nullptr, nullptr, nullptr, &anomalies);
+                        auto frame = adapter.convertStereoParts(*input, stereo, tracked, i, nullptr, nullptr, nullptr, &anomalies);
                         assert(frame && frame->hasImage() && frame->hasRangeFrame());
                     }
                     gNewCount.store(0U, std::memory_order_relaxed);
                     gCountNew.store(true, std::memory_order_release);
                     for (int i = 0; i < 100; ++i) {
                         anomalies = {};
-                        auto frame = adapter.convertStereoParts(*input, {}, stereo, tracked, i, nullptr, nullptr, nullptr, &anomalies);
+                        auto frame = adapter.convertStereoParts(*input, stereo, tracked, i, nullptr, nullptr, nullptr, &anomalies);
                         assert(frame && frame->hasRangeFrame());
                     }
                     gCountNew.store(false, std::memory_order_release);
@@ -902,7 +902,7 @@ int main()
             BudgetSource shortBudget;
             shortBudget.shortage = 1U;
             GraphicsFrameError error = GraphicsFrameError::None;
-            auto frame = adapter.convertStereoParts(parts, {}, stereo, shortBudget, 102U, nullptr, &error);
+            auto frame = adapter.convertStereoParts(parts, stereo, shortBudget, 102U, nullptr, &error);
             assert(!frame && error == GraphicsFrameError::Capacity);
             assert(shortBudget.calls == 1U && shortBudget.allocator->used < shortBudget.requested);
         }
@@ -949,9 +949,7 @@ int main()
 
         BlazeGraphicsFrameAdapter blaze;
         TrackedContextSource frameSource(storage);
-        GraphicsFrameRequest rangeAndCloud;
-        rangeAndCloud.components = GraphicsFrameComponent::Range | GraphicsFrameComponent::PointCloud;
-        const auto scene = blaze.convertSource(source, rangeAndCloud, frameSource);
+        const auto scene = blaze.convertSource(source, frameSource);
         assert(scene.has_value());
         GraphicsRangeFrameLayout expected;
         expected.width = 2; expected.height = 2;
@@ -996,37 +994,17 @@ int main()
         assert(range.rgb[6] == 1U && range.rgb[7] == 1U && range.rgb[8] == 1U);
         assert(range.rgb[9] == 1U && range.rgb[10] == 1U && range.rgb[11] == 1U);
 
-        // A PointCloud-only request still emits the range that carries the
-        // derived cloud, without unrelated auxiliary channels.
-        GraphicsFrameRequest cloudOnlyRequest;
-        cloudOnlyRequest.components = GraphicsFrameComponent::PointCloud;
-        const auto cloudOnly = blaze.convertSource(source, cloudOnlyRequest, frameSource);
-        assert(cloudOnly.has_value() && cloudOnly->pointClouds().empty());
-        assert(cloudOnly->ranges().size() == 1U);
-        const RangeFrame& cloudOnlyRange = cloudOnly->ranges().front().payload;
-        assert(cloudOnlyRange.canDerivePointCloud());
-        assert(cloudOnlyRange.intensity.empty() && cloudOnlyRange.confidence.empty());
-        assert(cloudOnlyRange.rgb.size() == 12U);
-
-        // A Range-only request keeps no cloud colours.
-        GraphicsFrameRequest rangeOnlyRequest;
-        rangeOnlyRequest.components = GraphicsFrameComponent::Range;
-        const auto rangeOnly = blaze.convertSource(source, rangeOnlyRequest, frameSource);
-        assert(rangeOnly.has_value() && rangeOnly->pointClouds().empty());
-        assert(rangeOnly->ranges().size() == 1U);
-        assert(rangeOnly->ranges().front().payload.rgb.empty());
-
         // Range evidence names the real failed rule, keeps the SDK sequence, and
         // stays empty when a valid range (and its intensity) is retained.
         std::optional<PylonRangeRejection> rejection;
-        const auto retainedRange = blaze.convertSource(source, rangeAndCloud, frameSource, 82U, &rejection);
+        const auto retainedRange = blaze.convertSource(source, frameSource, 82U, &rejection);
         assert(retainedRange.has_value() && !rejection.has_value());
 
         BlazeRangeSource missing;
         missing.width = 2;
         missing.height = 2;
         rejection.reset();
-        assert(!blaze.convertSource(missing, {}, frameSource, 83U, &rejection).has_value());
+        assert(!blaze.convertSource(missing, frameSource, 83U, &rejection).has_value());
         assert(rejection.has_value());
         assert(rejection->reason == PylonRangeRejection::Reason::MissingData);
         assert(rejection->frameSequence == 83U);
@@ -1034,7 +1012,7 @@ int main()
 
         frameSource.context = testContext([](const std::size_t) { return std::shared_ptr<std::uint8_t>(); });
         rejection.reset();
-        assert(!blaze.convertSource(source, rangeAndCloud, frameSource, 84U, &rejection).has_value());
+        assert(!blaze.convertSource(source, frameSource, 84U, &rejection).has_value());
         assert(rejection.has_value());
         assert(rejection->reason == PylonRangeRejection::Reason::StorageRefused);
         assert(rejection->frameSequence == 84U);
@@ -1048,7 +1026,7 @@ int main()
         shortStride.coordinateStride = source.coordinateStride / 2U;
         shortStride.reportedCoordinateStride = shortStride.coordinateStride;
         rejection.reset();
-        const auto fittedRange = blaze.convertSource(shortStride, rangeAndCloud, frameSource, 85U, &rejection);
+        const auto fittedRange = blaze.convertSource(shortStride, frameSource, 85U, &rejection);
         assert(fittedRange && fittedRange->hasRangeFrame());
         assert(fittedRange->ranges().front().payload.zValues[1] == 0.0F);
         assert(rejection && rejection->reason == PylonRangeRejection::Reason::StrideBelowMinimum);
@@ -1060,7 +1038,7 @@ int main()
         shortData.coordinateReadableBytes = sizeof(float) * 4U;
         shortData.intensity.readableBytes = sizeof(std::uint16_t);
         rejection.reset();
-        const auto fittedShort = blaze.convertSource(shortData, rangeAndCloud, frameSource, 86U, &rejection);
+        const auto fittedShort = blaze.convertSource(shortData, frameSource, 86U, &rejection);
         assert(fittedShort && fittedShort->hasRangeFrame());
         assert(rejection && rejection->reason == PylonRangeRejection::Reason::TruncatedData);
         assert(fittedShort->ranges().front().payload.zValues[3] == 0.0F);
@@ -1073,7 +1051,7 @@ int main()
         different.confidence.stride = 2; different.confidence.readableBytes = 2;
         PylonFrameAnomalies anomalies;
         rejection.reset();
-        const auto independent = blaze.convertSource(different, {}, frameSource, 88U, &rejection, &anomalies);
+        const auto independent = blaze.convertSource(different, frameSource, 88U, &rejection, &anomalies);
         assert(independent && independent->hasRangeFrame() && independent->images().size() == 2U);
         assert(independent->images()[0].payload.width == 1 && independent->images()[0].payload.height == 2);
         assert(independent->images()[1].payload.width == 3 && independent->images()[1].payload.height == 1);
@@ -1091,7 +1069,7 @@ int main()
         PylonFrameAnomalies emptyAnomalies;
         rejection.reset();
         const auto withoutIntensity = blaze.convertSource(
-            emptyIntensity, rangeAndCloud, frameSource, 89U, &rejection, &emptyAnomalies);
+            emptyIntensity, frameSource, 89U, &rejection, &emptyAnomalies);
         assert(withoutIntensity && withoutIntensity->hasRangeFrame());
         assert(withoutIntensity->ranges().front().payload.intensity.empty()
             && withoutIntensity->ranges().front().payload.rgb.empty());
@@ -1102,7 +1080,7 @@ int main()
         auto noRange = source;
         noRange.coordinates = nullptr; noRange.coordinateReadableBytes = 0U;
         rejection.reset();
-        const auto auxOnly = blaze.convertSource(noRange, {}, frameSource, 87U, &rejection);
+        const auto auxOnly = blaze.convertSource(noRange, frameSource, 87U, &rejection);
         assert(auxOnly && auxOnly->images().size() == 2U && !auxOnly->hasRangeFrame());
         assert(rejection && rejection->reason == PylonRangeRejection::Reason::MissingRange);
         assert(auxOnly->images().front().payload.data()[0] == 100U);
@@ -1112,19 +1090,12 @@ int main()
         std::uint8_t rawBytes[] = {1U, 2U, 3U};
         oddRange.rawRange = {rawBytes, 2U, Pylon::PixelType_BayerGR8, sizeof(rawBytes)};
         rejection.reset();
-        const auto retainedRaw = blaze.convertSource(oddRange, {}, frameSource, 88U, &rejection);
+        const auto retainedRaw = blaze.convertSource(oddRange, frameSource, 88U, &rejection);
         std::memset(rawBytes, 0xEE, sizeof(rawBytes));   // the published bytes are a copy
         assert(retainedRaw && retainedRaw->images().size() == 3U && !retainedRaw->hasRangeFrame());
         assert(rejection);
         const auto& raw = retainedRaw->images().back().payload;
         assert(raw.data()[0] == 1U && raw.data()[1] == 2U && raw.data()[2] == 3U && raw.data()[3] == 0U);
-
-        GraphicsFrameRequest unrequested;
-        unrequested.components = GraphicsFrameComponent::Image;
-        rejection.reset();
-        const auto imageOnly = blaze.convertSource(source, unrequested, frameSource, 86U, &rejection);
-        assert(imageOnly && imageOnly->hasImage() && !imageOnly->hasRangeFrame());
-        assert(!rejection.has_value());
 
         // Steady blaze frames, clean and malformed, allocate nothing after warmup.
         {
@@ -1141,14 +1112,14 @@ int main()
                 PylonFrameAnomalies steadyAnomalies;
                 for (int i = 0; i < 10; ++i) {
                     steadyAnomalies = {};
-                    auto frame = blaze.convertSource(*input, {}, steady, i, nullptr, &steadyAnomalies);
+                    auto frame = blaze.convertSource(*input, steady, i, nullptr, &steadyAnomalies);
                     assert(frame && frame->hasRangeFrame());
                 }
                 gNewCount.store(0U, std::memory_order_relaxed);
                 gCountNew.store(true, std::memory_order_release);
                 for (int i = 0; i < 100; ++i) {
                     steadyAnomalies = {};
-                    auto frame = blaze.convertSource(*input, {}, steady, i, nullptr, &steadyAnomalies);
+                    auto frame = blaze.convertSource(*input, steady, i, nullptr, &steadyAnomalies);
                     assert(frame && frame->hasRangeFrame());
                 }
                 gCountNew.store(false, std::memory_order_release);
