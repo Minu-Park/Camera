@@ -338,6 +338,63 @@ static void verifyWordAlignedBayerFrameDelivery(const PylonGraphicsFrameAdapter&
     }
 }
 
+static void verifyPackedBayerFrameDelivery(const PylonGraphicsFrameAdapter& adapter)
+{
+    constexpr unsigned width = 8U, height = 4U, rowBytes = 2U * width;
+    using Format = GraphicsImagePixelFormat;
+    const struct { Pylon::EPixelType pylon; Format format; unsigned bits; bool gigEPacked; } cases[] = {
+        {Pylon::PixelType_BayerGR10p, Format::BayerGR10, 10U, false},
+        {Pylon::PixelType_BayerRG10p, Format::BayerRG10, 10U, false},
+        {Pylon::PixelType_BayerGB10p, Format::BayerGB10, 10U, false},
+        {Pylon::PixelType_BayerBG10p, Format::BayerBG10, 10U, false},
+        {Pylon::PixelType_BayerGR12p, Format::BayerGR12, 12U, false},
+        {Pylon::PixelType_BayerRG12p, Format::BayerRG12, 12U, false},
+        {Pylon::PixelType_BayerGB12p, Format::BayerGB12, 12U, false},
+        {Pylon::PixelType_BayerBG12p, Format::BayerBG12, 12U, false},
+        {Pylon::PixelType_BayerGR12Packed, Format::BayerGR12, 12U, true},
+        {Pylon::PixelType_BayerRG12Packed, Format::BayerRG12, 12U, true},
+        {Pylon::PixelType_BayerGB12Packed, Format::BayerGB12, 12U, true},
+        {Pylon::PixelType_BayerBG12Packed, Format::BayerBG12, 12U, true},
+    };
+    for (const auto& test : cases) {
+        auto image = Pylon::CPylonImage::Create(test.pylon, width, height);
+        auto* const bytes = static_cast<std::uint8_t*>(image.GetBuffer());
+        assert(image.GetImageSize() == width * height * test.bits / 8U);
+        std::memset(bytes, 0, image.GetImageSize());
+        const auto codeAt = [&](unsigned index) { return ((1U << test.bits) - 1U) - 97U * index % 1000U; };
+        for (unsigned index = 0; index < width * height; ++index) {
+            const unsigned code = codeAt(index);
+            if (test.gigEPacked) {
+                // Two samples in three bytes: the high bits of each in the outer bytes.
+                auto* const pair = bytes + index / 2U * 3U;
+                pair[index % 2U * 2U] = static_cast<std::uint8_t>(code >> 4U);
+                pair[1] = static_cast<std::uint8_t>(pair[1] | (code & 0xFU) << (index % 2U * 4U));
+            } else {
+                for (unsigned bit = 0; bit < test.bits; ++bit)
+                    if (code >> bit & 1U) {
+                        const unsigned position = index * test.bits + bit;
+                        bytes[position / 8U] = static_cast<std::uint8_t>(bytes[position / 8U] | 1U << position % 8U);
+                    }
+            }
+        }
+
+        TrackedContextSource storage(GraphicsFrameContext::local());
+        std::optional<PylonImageRejection> diagnostic;
+        const auto delivered = adapter.convertGraphicsImageFrame(image, {}, storage, 103U, &diagnostic);
+        assert(delivered && delivered->hasImage() && !diagnostic);
+        const auto& out = delivered->images().front().payload;
+        assert(out.pixelFormat == test.format && out.bitAlignment == GraphicsImageBitAlignment::LeastSignificant);
+        assert(out.sourceFormat == static_cast<int>(test.pylon) && out.bitsPerPixel == 16);
+        assert(out.width == width && out.height == height && out.stride == rowBytes);
+        assert(storage.calls == 1U && storage.requestedBytes == rowBytes * height);
+        for (unsigned index = 0; index < width * height; ++index) {
+            std::uint16_t word = 0U;
+            std::memcpy(&word, out.data() + 2U * index, sizeof(word));
+            assert(word == codeAt(index));
+        }
+    }
+}
+
 // Exercise the published companion image, not the independently decoded range channels.
 static void verifyCompanionRows(const PylonGraphicsFrameAdapter& pylon)
 {
@@ -418,6 +475,7 @@ int main()
     PylonGraphicsFrameAdapter adapter;
     verifyBayer8FrameDelivery(adapter);
     verifyWordAlignedBayerFrameDelivery(adapter);
+    verifyPackedBayerFrameDelivery(adapter);
     verifyCompanionRows(adapter);
     GraphicsLocalFrameContextSource localSource;
     auto publishedFrame = adapter.convertGraphicsImageFrame(source, {}, localSource, 42U);

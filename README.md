@@ -92,9 +92,9 @@ For ordinary 2D BayerGR8, BayerRG8, BayerGB8 and BayerBG8 images, the adapter
 publishes the matching GE Bayer format and the original one-byte sensor samples.
 It copies only the image bytes, not SDK row padding, into frame-owned storage.
 GE can demosaic the declared pattern for display without replacing the raw frame.
-The corresponding non-packed Bayer10 and Bayer12 formats also preserve the CFA and
-their original least-significant-aligned 16-bit sample words. Packed Bayer
-variants are not covered by this mapping.
+Bayer10 and Bayer12 also preserve the CFA. Non-packed formats keep their original
+least-significant-aligned 16-bit sample words, and packed ones (`p` and `Packed`) are
+unpacked into such words without changing a sample.
 
 ## Validation
 
