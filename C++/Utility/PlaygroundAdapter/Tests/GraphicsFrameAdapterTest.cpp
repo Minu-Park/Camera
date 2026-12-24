@@ -829,6 +829,9 @@ int main()
                 const auto& rangeView = out.frame->ranges().front().initialView;
                 if (ace) {
                     assert(!rangeView.has_value());
+                    // Disparity 2 in column 1 of row 0, on the ray through the center of the pixel.
+                    const auto& range = out.frame->ranges().front().payload;
+                    assert(range.zValues[1] == 500.0F && range.xValues[1] == 750.0F && range.yValues[1] == 250.0F);
                 } else {
                     assert(rangeView.has_value());
                     assert(rangeView->lookDirection == (std::array<double, 3>{0.0, 0.0, 1.0}));

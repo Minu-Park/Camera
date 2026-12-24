@@ -799,6 +799,9 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     if (!xv || !yv || !zv) return false;
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const auto width = static_cast<std::size_t>(range.width);
+    // The principal point of a disparity image counts from the corner of the first pixel, and the point of a
+    // pixel lies on the ray through its center.
+    const double center = range.kind == StereoRangeKind::Disparity ? 0.5 : 0.0;
     for (std::size_t y = 0; y < static_cast<std::size_t>(range.height); ++y)
         for (std::size_t x = 0; x < width; ++x) {
             const auto index = y * width + x;
@@ -819,8 +822,8 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
                 continue;
             }
             const float z = static_cast<float>(depth);
-            xv[index] = static_cast<float>((static_cast<double>(x) - profile.principalPointU) * z / profile.focalLength);
-            yv[index] = static_cast<float>((static_cast<double>(y) - profile.principalPointV) * z / profile.focalLength);
+            xv[index] = static_cast<float>((static_cast<double>(x) + center - profile.principalPointU) * z / profile.focalLength);
+            yv[index] = static_cast<float>((static_cast<double>(y) + center - profile.principalPointV) * z / profile.focalLength);
             zv[index] = z;
             if (mv) mv[index] = 1U;
         }
