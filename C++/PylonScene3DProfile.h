@@ -40,7 +40,9 @@ struct PylonScene3DProfile
     {
         return geometry == GeometryKind::DisparityReconstruction
             && std::isfinite(coordinateScale) && coordinateScale > 0.0
+            && std::isfinite(coordinateOffset)
             && std::isfinite(baseline) && baseline > 0.0
-            && std::isfinite(focalLength) && focalLength > 0.0;
+            && std::isfinite(focalLength) && focalLength > 0.0
+            && std::isfinite(principalPointU) && std::isfinite(principalPointV);
     }
 };

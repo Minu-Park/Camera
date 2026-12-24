@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace {
@@ -163,6 +164,20 @@ std::optional<double> readFloatParameter(GenApi::INodeMap& nodeMap, const char* 
     auto* node = nodeMap.GetNode(name);
     if(!node || !GenApi::IsReadable(node)) return std::nullopt;
     return Pylon::CFloatParameter(nodeMap, name).GetValue();
+}
+
+/** Reads a value that nothing can stand in for. Throws when the camera does not tell it. */
+double readRequiredFloatParameter(GenApi::INodeMap& nodeMap, const char* name)
+{
+    if(const auto value = readFloatParameter(nodeMap, name)) return *value;
+    throw std::runtime_error(std::string(name) + " cannot be read");
+}
+
+/** Reads a value that has a fixed meaning on a camera without the feature, but not on one that has it. */
+double readFloatParameterUnlessAbsent(GenApi::INodeMap& nodeMap, const char* name, const double absent)
+{
+    auto* node = nodeMap.GetNode(name);
+    return node && GenApi::IsImplemented(node) ? readRequiredFloatParameter(nodeMap, name) : absent;
 }
 
 bool trySelectEnumValue(GenApi::INodeMap& nodeMap, const char* parameterName, const char* value)
@@ -379,12 +394,17 @@ CameraCaptureSettings CameraCaptureSettings::read(
         trySelectEnumValue(nodeMap, "Scan3dCoordinateSelector", "CoordinateC");
 
         PylonScene3DProfile calibrated = unknown;
-        calibrated.coordinateScale = readFloatParameter(nodeMap, "Scan3dCoordinateScale").value_or(ace ? 0.0 : 1.0);
-        calibrated.coordinateOffset = readFloatParameter(nodeMap, "Scan3dCoordinateOffset").value_or(0.0);
-        calibrated.baseline = readFloatParameter(nodeMap, "Scan3dBaseline").value_or(0.0);
-        calibrated.focalLength = readFloatParameter(nodeMap, "Scan3dFocalLength").value_or(0.0);
-        calibrated.principalPointU = readFloatParameter(nodeMap, "Scan3dPrincipalPointU").value_or(0.0);
-        calibrated.principalPointV = readFloatParameter(nodeMap, "Scan3dPrincipalPointV").value_or(0.0);
+        // Only Stereo ace measures a disparity, which has no meaning without its scale and baseline.
+        if(ace){
+            calibrated.coordinateScale = readRequiredFloatParameter(nodeMap, "Scan3dCoordinateScale");
+            calibrated.baseline = readRequiredFloatParameter(nodeMap, "Scan3dBaseline");
+        }else{
+            calibrated.coordinateScale = readFloatParameterUnlessAbsent(nodeMap, "Scan3dCoordinateScale", 1.0);
+        }
+        calibrated.coordinateOffset = readFloatParameterUnlessAbsent(nodeMap, "Scan3dCoordinateOffset", 0.0);
+        calibrated.focalLength = readRequiredFloatParameter(nodeMap, "Scan3dFocalLength");
+        calibrated.principalPointU = readRequiredFloatParameter(nodeMap, "Scan3dPrincipalPointU");
+        calibrated.principalPointV = readRequiredFloatParameter(nodeMap, "Scan3dPrincipalPointV");
         settings.profile = calibrated;
     });
     return settings;

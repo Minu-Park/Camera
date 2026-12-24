@@ -49,6 +49,9 @@ public:
     static constexpr std::int64_t scale = 8;
     static constexpr std::int64_t baseline = 16;
     static constexpr std::int64_t focalLength = 24;
+    static constexpr std::int64_t principalPointU = 32;
+    static constexpr std::int64_t principalPointV = 40;
+    static constexpr std::int64_t offset = 48;
 
     std::vector<std::int64_t> refused;
 
@@ -60,7 +63,8 @@ public:
             throw RUNTIME_EXCEPTION("The camera refused to tell the value.");
         assert(length == 8);
         const std::int64_t ticks = 125000000;
-        const double value = address == scale ? 0.0625 : address == baseline ? 0.08 : 1200.0;
+        const double value = address == scale ? 0.0625 : address == baseline ? 0.08
+            : address == focalLength ? 1200.0 : address == principalPointV ? 480.0 : 0.0;
         if (address == frequency) std::memcpy(buffer, &ticks, sizeof(ticks));
         else std::memcpy(buffer, &value, sizeof(value));
     }
@@ -83,6 +87,10 @@ constexpr const char* captureSettingsXml = R"(<?xml version="1.0" encoding="utf-
   <FloatReg Name="Scan3dBaseline"><Address>16</Address><Length>8</Length><AccessMode>RO</AccessMode>
     <pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess></FloatReg>
   <FloatReg Name="Scan3dFocalLength"><Address>24</Address><Length>8</Length><AccessMode>RO</AccessMode>
+    <pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess></FloatReg>
+  <FloatReg Name="Scan3dPrincipalPointU"><Address>32</Address><Length>8</Length><AccessMode>RO</AccessMode>
+    <pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess></FloatReg>
+  <FloatReg Name="Scan3dPrincipalPointV"><Address>40</Address><Length>8</Length><AccessMode>RO</AccessMode>
     <pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess></FloatReg>
   <Port Name="Device"/>
 </RegisterDescription>)";
@@ -1306,6 +1314,8 @@ int main()
         assert(known.ticksPerSecond == 125000000U);
         assert(known.profile.coordinateScale == 0.0625 && known.profile.focalLength == 1200.0);
         assert(known.profile.baseline == 0.08 && known.profile.hasDisparityCalibration());
+        // A measured zero is a value.
+        assert(known.profile.principalPointU == 0.0 && known.profile.principalPointV == 480.0);
 
         // The profile of the capture before is known, and must not be used again.
         port.refused = {RegisterPort::frequency};
@@ -1319,6 +1329,48 @@ int main()
         assert(settings.profile.family == ace.family && settings.profile.geometry == ace.geometry);
         assert(settings.profile.coordinateScale == 0.0 && settings.profile.baseline == 0.0);
         assert(settings.profile.focalLength == 0.0 && !settings.profile.hasDisparityCalibration());
+
+        // The same holds when the camera says beforehand that a value cannot be read, or lacks it.
+        PylonScene3DProfile mini;
+        mini.family = PylonScene3DProfile::DeviceFamily::StereoMini;
+        mini.geometry = PylonScene3DProfile::GeometryKind::DirectXyzRange;
+        const auto readWith = [&port](const std::string& from, const std::string& to, const PylonScene3DProfile& profile) {
+            std::string xml = captureSettingsXml;
+            const auto at = xml.find(from);
+            assert(at != std::string::npos);
+            xml.replace(at, from.size(), to);
+            GenApi::CNodeMapRef changed("Device");
+            changed._LoadXMLFromString(xml.c_str());
+            assert(changed._Connect(&port, "Device"));
+            return CameraCaptureSettings::read(*changed._Ptr, "BaslerGigE", profile).profile;
+        };
+        const auto unknown = [](const PylonScene3DProfile& profile) {
+            return !profile.hasDisparityCalibration() && profile.coordinateScale == 0.0 && profile.focalLength == 0.0;
+        };
+        const auto address = [](const std::int64_t value) {
+            return "<Address>" + std::to_string(value) + "</Address><Length>8</Length><AccessMode>";
+        };
+        port.refused.clear();
+        for (const auto value : {RegisterPort::scale, RegisterPort::baseline, RegisterPort::focalLength,
+                                 RegisterPort::principalPointU, RegisterPort::principalPointV})
+            assert(unknown(readWith(address(value) + "RO", address(value) + "WO", ace)));
+        for (const std::string value : {"Scan3dPrincipalPointU", "Scan3dPrincipalPointV"}) {
+            assert(unknown(readWith("Name=\"" + value, "Name=\"Other", ace)));
+            assert(unknown(readWith("Name=\"" + value, "Name=\"Other", mini)));
+        }
+
+        // Stereo mini delivers a depth: it needs no baseline, and without a scale the depth is as it is.
+        assert(readWith("Scan3dBaseline", "Other", mini).coordinateScale == 0.0625);
+        assert(readWith("Scan3dCoordinateScale", "Other", mini).coordinateScale == 1.0);
+        assert(unknown(readWith(address(RegisterPort::scale) + "RO", address(RegisterPort::scale) + "WO", mini)));
+
+        // A camera without an offset has none; one that has it and does not tell it leaves it open.
+        const std::string offsetNode = "<FloatReg Name=\"Scan3dCoordinateOffset\">" + address(RegisterPort::offset)
+            + "RO</AccessMode><pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess>"
+              "</FloatReg><Port Name=\"Device\"/>";
+        assert(readWith("<Port Name=\"Device\"/>", offsetNode, ace).hasDisparityCalibration());
+        port.refused = {RegisterPort::offset};
+        assert(unknown(readWith("<Port Name=\"Device\"/>", offsetNode, ace)));
     }
     // An exposure time is a positive number or nothing.
     for (const double invalid : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
