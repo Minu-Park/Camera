@@ -62,6 +62,24 @@ struct CameraCaptureFacts {
         std::optional<std::int64_t> gevTimestampTickFrequency,
         const std::string& deviceClass) noexcept;
 };
+/** @brief What the frames of a capture need and the camera does not send with them. */
+struct CameraCaptureSettings {
+    /** See CameraCaptureFacts::ticksPerSecond. */
+    std::uint64_t ticksPerSecond = 0;
+    PylonScene3DProfile profile;
+
+    /**
+     * @brief Reads the settings of the camera as it is now.
+     * @details A capture works without them. A value that the camera refuses to tell is logged and
+     * stays unknown; the one of an earlier capture is not used again. A stereo calibration that is
+     * not complete is unknown as a whole.
+     * @param profile What the camera is; only its calibration is read.
+     */
+    [[nodiscard]] static CameraCaptureSettings read(
+        GenApi::INodeMap& nodeMap,
+        const std::string& deviceClass,
+        PylonScene3DProfile profile);
+};
 /** @brief Live producer counters for the Camera device statusbar. */
 struct CameraRuntimeDiagnostics {
     bool grabbing = false;

@@ -18,6 +18,7 @@ using graphics_frame_detail::planGraphicsRangeWrite;
 #include <pylon/PylonDataContainer.h>
 #include <pylon/PylonImage.h>
 
+#include <algorithm>
 #include <array>
 #include <cassert>
 #include <cmath>
@@ -36,8 +37,55 @@ using graphics_frame_detail::planGraphicsRangeWrite;
 #include <memory>
 #include <optional>
 #include <type_traits>
+#include <vector>
 
 namespace {
+
+/** The registers of a stand-in for a camera, which can refuse the read of any of them. */
+class RegisterPort final : public GenApi::IPort
+{
+public:
+    static constexpr std::int64_t frequency = 0;
+    static constexpr std::int64_t scale = 8;
+    static constexpr std::int64_t baseline = 16;
+    static constexpr std::int64_t focalLength = 24;
+
+    std::vector<std::int64_t> refused;
+
+    GenApi::EAccessMode GetAccessMode() const override { return GenApi::RW; }
+
+    void Read(void* buffer, std::int64_t address, std::int64_t length) override
+    {
+        if (std::find(refused.begin(), refused.end(), address) != refused.end())
+            throw RUNTIME_EXCEPTION("The camera refused to tell the value.");
+        assert(length == 8);
+        const std::int64_t ticks = 125000000;
+        const double value = address == scale ? 0.0625 : address == baseline ? 0.08 : 1200.0;
+        if (address == frequency) std::memcpy(buffer, &ticks, sizeof(ticks));
+        else std::memcpy(buffer, &value, sizeof(value));
+    }
+
+    void Write(const void*, std::int64_t, std::int64_t) override {}
+};
+
+constexpr const char* captureSettingsXml = R"(<?xml version="1.0" encoding="utf-8"?>
+<RegisterDescription ModelName="StandIn" VendorName="Test" StandardNameSpace="None"
+    SchemaMajorVersion="1" SchemaMinorVersion="1" SchemaSubMinorVersion="0"
+    MajorVersion="1" MinorVersion="0" SubMinorVersion="0"
+    ProductGuid="0A2C9D6F-3E1B-4B1C-9B58-6B3B0C2D5E10" VersionGuid="0A2C9D6F-3E1B-4B1C-9B58-6B3B0C2D5E11"
+    xmlns="http://www.genicam.org/GenApi/Version_1_1"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.genicam.org/GenApi/Version_1_1 http://www.genicam.org/GenApi/GenApiSchema_Version_1_1.xsd">
+  <IntReg Name="GevTimestampTickFrequency"><Address>0</Address><Length>8</Length><AccessMode>RO</AccessMode>
+    <pPort>Device</pPort><Cachable>NoCache</Cachable><Sign>Signed</Sign><Endianess>LittleEndian</Endianess></IntReg>
+  <FloatReg Name="Scan3dCoordinateScale"><Address>8</Address><Length>8</Length><AccessMode>RO</AccessMode>
+    <pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess></FloatReg>
+  <FloatReg Name="Scan3dBaseline"><Address>16</Address><Length>8</Length><AccessMode>RO</AccessMode>
+    <pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess></FloatReg>
+  <FloatReg Name="Scan3dFocalLength"><Address>24</Address><Length>8</Length><AccessMode>RO</AccessMode>
+    <pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess></FloatReg>
+  <Port Name="Device"/>
+</RegisterDescription>)";
 
 std::atomic<bool> gCountNew{false};
 std::atomic<std::size_t> gNewCount{0};
@@ -1243,6 +1291,34 @@ int main()
             == std::to_string(static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())));
         assert(maximumFrame->images().front().descriptor.capture.time.ticks
             == static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()));
+    }
+    // Settings that the camera refuses to tell stay unknown and never keep a capture from starting.
+    {
+        RegisterPort port;
+        GenApi::CNodeMapRef nodes("Device");
+        nodes._LoadXMLFromString(captureSettingsXml);
+        assert(nodes._Connect(&port, "Device"));
+        PylonScene3DProfile ace;
+        ace.family = PylonScene3DProfile::DeviceFamily::StereoAce;
+        ace.geometry = PylonScene3DProfile::GeometryKind::DisparityReconstruction;
+
+        const auto known = CameraCaptureSettings::read(*nodes._Ptr, "BaslerGigE", ace);
+        assert(known.ticksPerSecond == 125000000U);
+        assert(known.profile.coordinateScale == 0.0625 && known.profile.focalLength == 1200.0);
+        assert(known.profile.baseline == 0.08 && known.profile.hasDisparityCalibration());
+
+        // The profile of the capture before is known, and must not be used again.
+        port.refused = {RegisterPort::frequency};
+        auto settings = CameraCaptureSettings::read(*nodes._Ptr, "BaslerGigE", known.profile);
+        assert(settings.ticksPerSecond == 0U && settings.profile.hasDisparityCalibration());
+
+        // One missing value makes the whole calibration unknown, which shows the raw range.
+        port.refused = {RegisterPort::focalLength};
+        settings = CameraCaptureSettings::read(*nodes._Ptr, "BaslerGigE", known.profile);
+        assert(settings.ticksPerSecond == 125000000U);
+        assert(settings.profile.family == ace.family && settings.profile.geometry == ace.geometry);
+        assert(settings.profile.coordinateScale == 0.0 && settings.profile.baseline == 0.0);
+        assert(settings.profile.focalLength == 0.0 && !settings.profile.hasDisparityCalibration());
     }
     // An exposure time is a positive number or nothing.
     for (const double invalid : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),

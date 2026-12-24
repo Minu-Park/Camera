@@ -172,6 +172,28 @@ bool trySelectEnumValue(GenApi::INodeMap& nodeMap, const char* parameterName, co
         && Pylon::CEnumParameter(nodeMap, parameterName).TrySetValue(value);
 }
 
+/**
+ * Runs an access to the camera that a capture can do without. IsReadable() does not promise that the
+ * read itself succeeds. When the camera refuses, the reason is in the log.
+ */
+template<typename Access>
+void tryCameraAccess(const char* action, const char* what, Access&& access) noexcept
+{
+    std::string reason;
+    try{
+        try{
+            access();
+            return;
+        }catch(const GenICam::GenericException& e){
+            reason = e.GetDescription();
+        }catch(const std::exception& e){
+            reason = e.what();
+        }
+        CameraSystem::syslog(std::string(action) + " " + what + " failed: " + reason, true);
+    }catch(...){
+    }
+}
+
 class ScopedEnumValueRestore
 {
 public:
@@ -189,10 +211,9 @@ public:
     {
         if(!_originalValue) return;
 
-        auto* node = _nodeMap.GetNode(_parameterName);
-        if(node && GenApi::IsWritable(node)){
-            Pylon::CEnumParameter(_nodeMap, _parameterName).TrySetValue(_originalValue->c_str());
-        }
+        tryCameraAccess("Restoring", _parameterName, [this]{
+            trySelectEnumValue(_nodeMap, _parameterName, _originalValue->c_str());
+        });
     }
 
     ScopedEnumValueRestore(const ScopedEnumValueRestore&) = delete;
@@ -323,6 +344,50 @@ std::uint64_t CameraCaptureFacts::timestampTickFrequency(
         return static_cast<std::uint64_t>(*gevTimestampTickFrequency);
     }
     return deviceClass == Pylon::BaslerUsbDeviceClass ? 1'000'000'000ULL : 0ULL;
+}
+
+CameraCaptureSettings CameraCaptureSettings::read(
+    GenApi::INodeMap& nodeMap,
+    const std::string& deviceClass,
+    PylonScene3DProfile profile)
+{
+    CameraCaptureSettings settings;
+    std::optional<std::int64_t> gevFrequency;
+    tryCameraAccess("Reading", "GevTimestampTickFrequency", [&]{
+        GenApi::CIntegerPtr frequency(nodeMap.GetNode("GevTimestampTickFrequency"));
+        if(frequency.IsValid() && GenApi::IsReadable(frequency)) gevFrequency = frequency->GetValue();
+    });
+    settings.ticksPerSecond = CameraCaptureFacts::timestampTickFrequency(gevFrequency, deviceClass);
+
+    const bool ace = profile.family == PylonScene3DProfile::DeviceFamily::StereoAce;
+    settings.profile = profile;
+    if(!ace && profile.family != PylonScene3DProfile::DeviceFamily::StereoMini) return settings;
+
+    // Unknown until everything is read.
+    PylonScene3DProfile unknown;
+    unknown.family = profile.family;
+    unknown.geometry = profile.geometry;
+    settings.profile = unknown;
+    tryCameraAccess("Reading", "the stereo calibration", [&]{
+        // The calibration follows the region, binning and depth resolution, and belongs to the
+        // selected component and coordinate. The selections of the user are put back.
+        ScopedEnumValueRestore sourceRestore(nodeMap, "SourceSelector");
+        ScopedEnumValueRestore componentRestore(nodeMap, "ComponentSelector");
+        ScopedEnumValueRestore coordinateRestore(nodeMap, "Scan3dCoordinateSelector");
+        if(!ace) trySelectEnumValue(nodeMap, "SourceSelector", "Source1");
+        trySelectEnumValue(nodeMap, "ComponentSelector", ace ? "Disparity" : "Range");
+        trySelectEnumValue(nodeMap, "Scan3dCoordinateSelector", "CoordinateC");
+
+        PylonScene3DProfile calibrated = unknown;
+        calibrated.coordinateScale = readFloatParameter(nodeMap, "Scan3dCoordinateScale").value_or(ace ? 0.0 : 1.0);
+        calibrated.coordinateOffset = readFloatParameter(nodeMap, "Scan3dCoordinateOffset").value_or(0.0);
+        calibrated.baseline = readFloatParameter(nodeMap, "Scan3dBaseline").value_or(0.0);
+        calibrated.focalLength = readFloatParameter(nodeMap, "Scan3dFocalLength").value_or(0.0);
+        calibrated.principalPointU = readFloatParameter(nodeMap, "Scan3dPrincipalPointU").value_or(0.0);
+        calibrated.principalPointV = readFloatParameter(nodeMap, "Scan3dPrincipalPointV").value_or(0.0);
+        settings.profile = calibrated;
+    });
+    return settings;
 }
 
 Camera::Camera(CameraSystem *parent, const int allottedNumber) : _system(parent), _allottedNumber(allottedNumber)
@@ -638,34 +703,11 @@ void Camera::configureStereoMiniStream(GenApi::INodeMap& nodeMap)
 bool Camera::readCaptureSettings()
 {
     return accessFeatures([this](GenApi::INodeMap& nodeMap, std::uint64_t) {
-        std::optional<std::int64_t> gevFrequency;
-        GenApi::CIntegerPtr frequency(nodeMap.GetNode("GevTimestampTickFrequency"));
-        if(frequency.IsValid() && GenApi::IsReadable(frequency)) gevFrequency = frequency->GetValue();
-        _ticksPerSecond.store(CameraCaptureFacts::timestampTickFrequency(
-            gevFrequency, _currentCamera.GetDeviceInfo().GetDeviceClass().c_str()), std::memory_order_release);
-
-        auto profile = scene3DProfile();
-        const bool ace = profile.family == PylonScene3DProfile::DeviceFamily::StereoAce;
-        if(!ace && profile.family != PylonScene3DProfile::DeviceFamily::StereoMini) return;
-
-        // The calibration follows the region, binning and depth resolution, and belongs to the
-        // selected component and coordinate. The selections of the user are put back.
-        ScopedEnumValueRestore sourceRestore(nodeMap, "SourceSelector");
-        ScopedEnumValueRestore componentRestore(nodeMap, "ComponentSelector");
-        ScopedEnumValueRestore coordinateRestore(nodeMap, "Scan3dCoordinateSelector");
-        if(!ace) trySelectEnumValue(nodeMap, "SourceSelector", "Source1");
-        trySelectEnumValue(nodeMap, "ComponentSelector", ace ? "Disparity" : "Range");
-        trySelectEnumValue(nodeMap, "Scan3dCoordinateSelector", "CoordinateC");
-
-        profile.coordinateScale = readFloatParameter(nodeMap, "Scan3dCoordinateScale").value_or(ace ? 0.0 : 1.0);
-        profile.coordinateOffset = readFloatParameter(nodeMap, "Scan3dCoordinateOffset").value_or(0.0);
-        profile.baseline = readFloatParameter(nodeMap, "Scan3dBaseline").value_or(0.0);
-        profile.focalLength = readFloatParameter(nodeMap, "Scan3dFocalLength").value_or(0.0);
-        profile.principalPointU = readFloatParameter(nodeMap, "Scan3dPrincipalPointU").value_or(0.0);
-        profile.principalPointV = readFloatParameter(nodeMap, "Scan3dPrincipalPointV").value_or(0.0);
-
+        const auto settings = CameraCaptureSettings::read(
+            nodeMap, _currentCamera.GetDeviceInfo().GetDeviceClass().c_str(), scene3DProfile());
+        _ticksPerSecond.store(settings.ticksPerSecond, std::memory_order_release);
         std::lock_guard<std::mutex> lock(_scene3DProfileMutex);
-        _scene3DProfile = profile;
+        _scene3DProfile = settings.profile;
     });
 }
 

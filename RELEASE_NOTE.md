@@ -6,7 +6,7 @@
 
 - Say which camera captured each image and range (vendor, model, serial number), how many ticks its device time has per second (GigE and USB3 Vision), and the exposure time when the camera sends it as chunk data. Cameras without the timestamp chunk now give the device time of the grab result.
 
-- Read the stereo calibration again with every capture start. It was read once while connecting, so a later change of region, binning or depth resolution gave wrong point clouds until the camera was connected again. Stereo ace color images are marked as registered to the range according to the pixel format of each frame.
+- Read the stereo calibration again with every capture start. It was read once while connecting, so a later change of region, binning or depth resolution gave wrong point clouds until the camera was connected again. A capture also starts when the camera refuses to tell these values; the range is then shown as an image. Stereo ace color images are marked as registered to the range according to the pixel format of each frame.
 
 - Show the diagnostics of the camera module in the Playground log. They were written to the console, which the plugin does not have; routine messages are gone.
 
