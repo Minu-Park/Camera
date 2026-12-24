@@ -5,12 +5,15 @@
 
 #include <pylon/PylonIncludes.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 // StopGrabbing() hides a stop that the camera refused and reports a normal one. The next start is
 // where the refusal shows, because pylon first stops the camera again. These tests pin that the
@@ -57,7 +60,19 @@ int main()
         return kSkipped;
     }
 
+    std::mutex logMutex;
+    std::vector<std::string> warnings;
+    CameraSystem::setLog([&](const std::string& message, const bool warning) {
+        std::lock_guard<std::mutex> lock(logMutex);
+        if (warning) warnings.push_back(message);
+    });
+
     Camera camera(&system);
+    CameraCaptureFacts captured;
+    camera.registerGrabCallback([&](const Pylon::CPylonImage&, std::size_t, const CameraCaptureFacts& facts) {
+        std::lock_guard<std::mutex> lock(logMutex);
+        captured = facts;
+    });
     std::string error;
     if (!camera.open(devices.front(), &error)) {
         std::fprintf(stderr, "The pylon camera emulator did not open: %s\n", error.c_str());
@@ -67,6 +82,13 @@ int main()
         &onAcquisitionStop, GenApi::cbPostInsideLock);
 
     captureLive(camera);
+    {
+        // The emulator has no chunks and no timestamps: it is named, and nothing else is claimed.
+        std::lock_guard<std::mutex> lock(logMutex);
+        assert(captured.camera.vendor == "Basler" && !captured.camera.model.empty());
+        assert(captured.camera.serialNumber == std::string(devices.front().GetSerialNumber().c_str()));
+        assert(!captured.exposureTimeUs && !captured.timestampTicks && captured.ticksPerSecond == 0U);
+    }
     refuseStop.store(true);
     camera.stop();
 
@@ -75,12 +97,21 @@ int main()
     assert(refused.reason.find("did not start") != std::string::npos);
     assert(refused.reason.find("The camera refused to stop.") != std::string::npos);
 
+    {
+        // The refusal reaches the log of the host, not the console.
+        std::lock_guard<std::mutex> lock(logMutex);
+        assert(std::any_of(warnings.begin(), warnings.end(), [](const std::string& message) {
+            return message.find("The camera refused to stop.") != std::string::npos;
+        }));
+    }
+
     refuseStop.store(false);
     captureLive(camera);
     camera.stop();
 
     GenApi::Deregister(callback);
     camera.close();
+    CameraSystem::setLog({});
     std::printf("Camera acquisition start passed.\n");
     return 0;
 }

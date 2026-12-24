@@ -46,10 +46,14 @@ public:
     /** @brief Composes the zero-device diagnostic from the live pylon environment. */
     static std::string emptyDiscoveryMessage();
 
+    /** @brief Receives the diagnostics of the module; may be called from any thread. */
+    using Log = std::function<void(const std::string &message, bool warning)>;
+    /** @brief Sets who receives the diagnostics of every camera. Without one they are dropped. */
+    static void setLog(Log log);
     static void syslog(const std::string &message, bool warning=false);
 
 private:
-    void updateCameraListImpl(bool report = true);
+    void updateCameraListImpl();
     std::vector<CameraDeviceDescriptor> deviceCatalogLocked() const;
 
     DeviceEnumerator _deviceEnumerator;

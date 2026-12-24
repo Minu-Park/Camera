@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <memory>
 #include <stdexcept>
 #include <thread>
 
@@ -13,6 +14,17 @@
 #endif
 
 namespace {
+
+struct LogTarget {
+    std::mutex mutex;
+    std::shared_ptr<const CameraSystem::Log> log;
+};
+
+LogTarget& logTarget()
+{
+    static LogTarget target;
+    return target;
+}
 
 /** @brief Reads the pylon version, loaded transport layers and local IPv4 interfaces for the empty-list diagnostic. */
 class PylonDiscoveryEnvironment final : public CameraDiscoveryDiagnostics::Environment {
@@ -116,18 +128,15 @@ CameraSystem::~CameraSystem(){
     }
 }
 
-void CameraSystem::updateCameraListImpl(bool report)
+void CameraSystem::updateCameraListImpl()
 {
     DeviceInfoList_t updated;
-    std::size_t count = 0;
-    std::vector<std::string> friendlyNames;
     std::unique_lock<std::mutex> enumerationLock(_enumerationMutex);
     try {
         if (_deviceEnumerator) {
             _deviceEnumerator(updated);
-            count = updated.size();
         } else {
-            count = _tlFactory->EnumerateDevices(updated);
+            _tlFactory->EnumerateDevices(updated);
         }
     } catch (...) {
         {
@@ -136,23 +145,12 @@ void CameraSystem::updateCameraListImpl(bool report)
         }
         throw;
     }
-    if (report) {
-        friendlyNames.reserve(updated.size());
-        for (const auto& device : updated) {
-            friendlyNames.emplace_back(device.GetFriendlyName().c_str());
-        }
-    }
     {
         std::lock_guard<std::mutex> lock(_mutex);
         _devices.clear();
         for (const auto& device : updated) _devices.push_back(device);
     }
-    if (report) {
-        syslog("Updated the camera list: " + to_string(count) + " Camera(s) found.");
-        if (count == 0 && !_deviceEnumerator && _tlFactory) reportEmptyDiscovery(*_tlFactory);
-        for (const auto& name : friendlyNames) syslog("-- " + name);
-    }
-    enumerationLock.unlock();
+    if (updated.empty() && !_deviceEnumerator && _tlFactory) reportEmptyDiscovery(*_tlFactory);
 }
 
 void CameraSystem::updateCameraList(){
@@ -238,10 +236,8 @@ CDeviceInfo CameraSystem::getCameraInfo(const string &cameraName) {
     try{
         updateCameraListImpl();
         std::lock_guard<std::mutex> lock(_mutex);
-        syslog("Searching for the device information of " + cameraName + "...");
         for(auto &cur:_devices){
             if(cameraName == cur.GetFriendlyName().c_str()){
-                syslog("Matched information found.");
                 return cur;
             }
         }
@@ -261,8 +257,6 @@ Camera *CameraSystem::addCamera()
     std::lock_guard<std::mutex> lock(_mutex);
     auto camera = new Camera(this, static_cast<int>(_nextCameraNumber++));
     _cameraList.push_back(camera);
-
-    syslog("New camera instance created.");
     return camera;
 }
 
@@ -281,7 +275,6 @@ void CameraSystem::removeCamera(Camera *camera)
     if (!removed) return;
 
     delete camera;
-    syslog("This camera instance was removed.");
 }
 
 Camera *CameraSystem::getCamera(const int allottedNumber) const {
@@ -330,9 +323,21 @@ IPylonDevice* CameraSystem::createDevice(const CDeviceInfo &deviceInfo)
     return _tlFactory->CreateDevice(deviceInfo);
 }
 
+void CameraSystem::setLog(Log log)
+{
+    auto& target = logTarget();
+    std::lock_guard<std::mutex> lock(target.mutex);
+    target.log = log ? std::make_shared<const Log>(std::move(log)) : nullptr;
+}
+
 void CameraSystem::syslog(const string &message, const bool warning)
 {
-    if(!warning) cout << "[Camera System] " << message << endl;
-    else cerr << "[Camera System] " << message << endl;
+    std::shared_ptr<const Log> log;
+    {
+        auto& target = logTarget();
+        std::lock_guard<std::mutex> lock(target.mutex);
+        log = target.log;
+    }
+    if(log) (*log)(message, warning);
 }
 

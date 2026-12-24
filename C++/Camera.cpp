@@ -7,12 +7,11 @@
 #include <algorithm>
 #include <cctype>
 #include <chrono>
+#include <cmath>
 #include <exception>
 #include <initializer_list>
-#include <iomanip>
 #include <limits>
 #include <optional>
-#include <sstream>
 #include <string>
 
 namespace {
@@ -30,38 +29,44 @@ std::optional<std::int64_t> readChunkInteger(GenApi::INodeMap& nodeMap, const ch
     }
 }
 
-CameraCaptureFacts captureFactsFromGrabResult(const CGrabResultPtr& grabResult) noexcept
+std::optional<double> readChunkFloat(GenApi::INodeMap& nodeMap, const char* name) noexcept
 {
     try{
-        if(!grabResult.IsValid() || !grabResult->GrabSucceeded()
-           || !grabResult->IsChunkDataAvailable()){
-            return {};
-        }
-        auto& chunkNodeMap = grabResult->GetChunkDataNodeMap();
-        const auto frameId = readChunkInteger(chunkNodeMap, "ChunkFrameID");
-        // Newer cameras expose the recommended Timestamp Value chunk; older cameras expose ChunkTimestamp.
-        auto timestampTicks = readChunkInteger(chunkNodeMap, "BslChunkTimestampValue");
-        if(!timestampTicks || *timestampTicks < 0){
-            timestampTicks = readChunkInteger(chunkNodeMap, "ChunkTimestamp");
-        }
-        return CameraCaptureFacts::fromChunkValues(frameId, timestampTicks);
+        Pylon::CFloatParameter parameter(nodeMap, name);
+        if(!parameter.IsReadable()) return std::nullopt;
+        return parameter.GetValue();
     }catch(...){
-        return {};
+        return std::nullopt;
     }
 }
 
-std::string fpsText(const std::uint64_t frames, const std::int64_t elapsedMs)
+CameraCaptureFacts captureFactsFromGrabResult(const CGrabResultPtr& grabResult) noexcept
 {
-    if(elapsedMs <= 0) return "0.0";
-    std::ostringstream out;
-    out << std::fixed << std::setprecision(1)
-        << (static_cast<double>(frames) * 1000.0 / static_cast<double>(elapsedMs));
-    return out.str();
-}
-
-const char* acquisitionActionName(const CameraAcquisitionAction action)
-{
-    return action == CameraAcquisitionAction::Single ? "single" : "live";
+    try{
+        if(!grabResult.IsValid() || !grabResult->GrabSucceeded()){
+            return {};
+        }
+        std::optional<std::int64_t> frameId;
+        std::optional<std::int64_t> timestampTicks;
+        std::optional<double> exposureTimeUs;
+        if(grabResult->IsChunkDataAvailable()){
+            auto& chunkNodeMap = grabResult->GetChunkDataNodeMap();
+            frameId = readChunkInteger(chunkNodeMap, "ChunkFrameID");
+            // Newer cameras expose the recommended Timestamp Value chunk; older cameras expose ChunkTimestamp.
+            timestampTicks = readChunkInteger(chunkNodeMap, "BslChunkTimestampValue");
+            if(!timestampTicks || *timestampTicks < 0){
+                timestampTicks = readChunkInteger(chunkNodeMap, "ChunkTimestamp");
+            }
+            exposureTimeUs = readChunkFloat(chunkNodeMap, "ChunkExposureTime");
+        }
+        // Without the chunk, the grab result carries the time itself; zero means no timestamp.
+        if((!timestampTicks || *timestampTicks < 0) && grabResult->GetTimeStamp() != 0){
+            timestampTicks = static_cast<std::int64_t>(grabResult->GetTimeStamp());
+        }
+        return CameraCaptureFacts::fromChunkValues(frameId, timestampTicks, exposureTimeUs);
+    }catch(...){
+        return {};
+    }
 }
 
 template<typename Callback>
@@ -158,12 +163,6 @@ std::optional<double> readFloatParameter(GenApi::INodeMap& nodeMap, const char* 
     auto* node = nodeMap.GetNode(name);
     if(!node || !GenApi::IsReadable(node)) return std::nullopt;
     return Pylon::CFloatParameter(nodeMap, name).GetValue();
-}
-
-bool isColorPixelFormat(const std::string& value)
-{
-    const auto lower = toLowerCopy(value);
-    return lower.find("rgb") != std::string::npos || lower.find("bgr") != std::string::npos;
 }
 
 bool trySelectEnumValue(GenApi::INodeMap& nodeMap, const char* parameterName, const char* value)
@@ -300,7 +299,8 @@ void applyGenDcContainerDefaults(GenApi::INodeMap& nodeMap, GenApi::INodeMap& in
 
 CameraCaptureFacts CameraCaptureFacts::fromChunkValues(
     const std::optional<std::int64_t> rawFrameId,
-    const std::optional<std::int64_t> rawTimestampTicks) noexcept
+    const std::optional<std::int64_t> rawTimestampTicks,
+    const std::optional<double> rawExposureTimeUs) noexcept
 {
     CameraCaptureFacts facts;
     if(rawFrameId && *rawFrameId >= 0){
@@ -309,7 +309,20 @@ CameraCaptureFacts CameraCaptureFacts::fromChunkValues(
     if(rawTimestampTicks && *rawTimestampTicks >= 0){
         facts.timestampTicks = static_cast<std::uint64_t>(*rawTimestampTicks);
     }
+    if(rawExposureTimeUs && std::isfinite(*rawExposureTimeUs) && *rawExposureTimeUs > 0.0){
+        facts.exposureTimeUs = *rawExposureTimeUs;
+    }
     return facts;
+}
+
+std::uint64_t CameraCaptureFacts::timestampTickFrequency(
+    const std::optional<std::int64_t> gevTimestampTickFrequency,
+    const std::string& deviceClass) noexcept
+{
+    if(gevTimestampTickFrequency && *gevTimestampTickFrequency > 0){
+        return static_cast<std::uint64_t>(*gevTimestampTickFrequency);
+    }
+    return deviceClass == Pylon::BaslerUsbDeviceClass ? 1'000'000'000ULL : 0ULL;
 }
 
 Camera::Camera(CameraSystem *parent, const int allottedNumber) : _system(parent), _allottedNumber(allottedNumber)
@@ -420,18 +433,15 @@ bool Camera::openAttached(Pylon::IPylonDevice* device, std::string* errorOut){
     try{
         _deviceAvailable.store(false, std::memory_order_release);
         clearNodeEventHandlers();
-        std::string cameraName;
-        try{
-            cameraName = device->GetDeviceInfo().GetFullName().c_str();
-        }catch(...){
-        }
-        CameraSystem::syslog("Try to open " + (cameraName.empty() ? std::string("any one of the cameras on this system") : cameraName) + ".");
         _currentCamera.Attach(device, Cleanup_Delete);
         attached = true;
         _currentCamera.Open();
         if(_currentCamera.IsOpen()){
             markOpened(_currentCamera);
         }
+        const auto& info = _currentCamera.GetDeviceInfo();
+        _identity = {info.GetVendorName().c_str(), info.GetModelName().c_str(),
+            info.GetSerialNumber().c_str()};
         configureStreamForConnectedCamera();
         try{
             setAcquisitionCapabilities(observeAcquisitionCapabilities(_currentCamera.GetNodeMap()));
@@ -563,13 +573,10 @@ void Camera::configureStreamForConnectedCamera()
         configureBlazeStream(nodeMap);
     }
 
-    const auto streamKind = _streamKind.load(std::memory_order_acquire);
-    const auto* routeText = streamKind == StreamKind::MultiPart3D ? "3D-only" : "2D";
-    const auto modelName = toLowerCopy(_currentCamera.GetDeviceInfo().GetModelName().c_str());
-    CameraSystem::syslog("[Info " + to_string(_allottedNumber) + "] model="
-                         + modelName
-                         + " family=" + deviceFamilyName(family)
-                         + " route=" + routeText);
+    if(family != PylonScene3DProfile::DeviceFamily::Image2D){
+        CameraSystem::syslog(std::string(_currentCamera.GetDeviceInfo().GetModelName().c_str())
+            + " opened as a " + deviceFamilyName(family) + " 3D camera.");
+    }
 }
 
 void Camera::configureBlazeStream(GenApi::INodeMap& nodeMap)
@@ -609,22 +616,12 @@ void Camera::configureBlazeStream(GenApi::INodeMap& nodeMap)
 void Camera::configureStereoAceStream(GenApi::INodeMap& nodeMap)
 {
     _streamKind.store(StreamKind::MultiPart3D, std::memory_order_release);
-    const auto intensityFormat = enableComponent(nodeMap, "Intensity", {"RGB8", "Mono8"});
+    enableComponent(nodeMap, "Intensity", {"RGB8", "Mono8"});
     enableComponent(nodeMap, "Disparity", {"Coord3D_C16"});
 
-    PylonScene3DProfile profile;
-    profile.family = PylonScene3DProfile::DeviceFamily::StereoAce;
-    profile.geometry = PylonScene3DProfile::GeometryKind::DisparityReconstruction;
-    profile.colorRegisteredToRange = isColorPixelFormat(intensityFormat);
-    profile.coordinateScale = readFloatParameter(nodeMap, "Scan3dCoordinateScale").value_or(0.0);
-    profile.coordinateOffset = readFloatParameter(nodeMap, "Scan3dCoordinateOffset").value_or(0.0);
-    profile.baseline = readFloatParameter(nodeMap, "Scan3dBaseline").value_or(0.0);
-    profile.focalLength = readFloatParameter(nodeMap, "Scan3dFocalLength").value_or(0.0);
-    profile.principalPointU = readFloatParameter(nodeMap, "Scan3dPrincipalPointU").value_or(0.0);
-    profile.principalPointV = readFloatParameter(nodeMap, "Scan3dPrincipalPointV").value_or(0.0);
-
     std::lock_guard<std::mutex> lock(_scene3DProfileMutex);
-    _scene3DProfile = std::move(profile);
+    _scene3DProfile.family = PylonScene3DProfile::DeviceFamily::StereoAce;
+    _scene3DProfile.geometry = PylonScene3DProfile::GeometryKind::DisparityReconstruction;
 }
 
 void Camera::configureStereoMiniStream(GenApi::INodeMap& nodeMap)
@@ -633,19 +630,48 @@ void Camera::configureStereoMiniStream(GenApi::INodeMap& nodeMap)
     enableComponent(nodeMap, "Intensity");
     enableComponent(nodeMap, "Range", {"Coord3D_ABC32f", "Coord3D_C16"});
 
-    PylonScene3DProfile profile;
-    profile.family = PylonScene3DProfile::DeviceFamily::StereoMini;
-    profile.geometry = PylonScene3DProfile::GeometryKind::DirectXyzRange;
-    profile.colorRegisteredToRange = false;
-    profile.coordinateScale = readFloatParameter(nodeMap, "Scan3dCoordinateScale").value_or(1.0);
-    profile.coordinateOffset = readFloatParameter(nodeMap, "Scan3dCoordinateOffset").value_or(0.0);
-    profile.baseline = readFloatParameter(nodeMap, "Scan3dBaseline").value_or(0.0);
-    profile.focalLength = readFloatParameter(nodeMap, "Scan3dFocalLength").value_or(0.0);
-    profile.principalPointU = readFloatParameter(nodeMap, "Scan3dPrincipalPointU").value_or(0.0);
-    profile.principalPointV = readFloatParameter(nodeMap, "Scan3dPrincipalPointV").value_or(0.0);
-
     std::lock_guard<std::mutex> lock(_scene3DProfileMutex);
-    _scene3DProfile = std::move(profile);
+    _scene3DProfile.family = PylonScene3DProfile::DeviceFamily::StereoMini;
+    _scene3DProfile.geometry = PylonScene3DProfile::GeometryKind::DirectXyzRange;
+}
+
+bool Camera::readCaptureSettings()
+{
+    return accessFeatures([this](GenApi::INodeMap& nodeMap, std::uint64_t) {
+        std::optional<std::int64_t> gevFrequency;
+        GenApi::CIntegerPtr frequency(nodeMap.GetNode("GevTimestampTickFrequency"));
+        if(frequency.IsValid() && GenApi::IsReadable(frequency)) gevFrequency = frequency->GetValue();
+        _ticksPerSecond.store(CameraCaptureFacts::timestampTickFrequency(
+            gevFrequency, _currentCamera.GetDeviceInfo().GetDeviceClass().c_str()), std::memory_order_release);
+
+        auto profile = scene3DProfile();
+        const bool ace = profile.family == PylonScene3DProfile::DeviceFamily::StereoAce;
+        if(!ace && profile.family != PylonScene3DProfile::DeviceFamily::StereoMini) return;
+
+        // The calibration follows the region, binning and depth resolution, and belongs to the
+        // selected component and coordinate. The selections of the user are put back.
+        ScopedEnumValueRestore sourceRestore(nodeMap, "SourceSelector");
+        ScopedEnumValueRestore componentRestore(nodeMap, "ComponentSelector");
+        ScopedEnumValueRestore coordinateRestore(nodeMap, "Scan3dCoordinateSelector");
+        if(!ace) trySelectEnumValue(nodeMap, "SourceSelector", "Source1");
+        trySelectEnumValue(nodeMap, "ComponentSelector", ace ? "Disparity" : "Range");
+        trySelectEnumValue(nodeMap, "Scan3dCoordinateSelector", "CoordinateC");
+
+        profile.coordinateScale = readFloatParameter(nodeMap, "Scan3dCoordinateScale").value_or(ace ? 0.0 : 1.0);
+        profile.coordinateOffset = readFloatParameter(nodeMap, "Scan3dCoordinateOffset").value_or(0.0);
+        profile.baseline = readFloatParameter(nodeMap, "Scan3dBaseline").value_or(0.0);
+        profile.focalLength = readFloatParameter(nodeMap, "Scan3dFocalLength").value_or(0.0);
+        profile.principalPointU = readFloatParameter(nodeMap, "Scan3dPrincipalPointU").value_or(0.0);
+        profile.principalPointV = readFloatParameter(nodeMap, "Scan3dPrincipalPointV").value_or(0.0);
+
+        std::lock_guard<std::mutex> lock(_scene3DProfileMutex);
+        _scene3DProfile = profile;
+    });
+}
+
+void Camera::forgetTimestampTickFrequency() noexcept
+{
+    _ticksPerSecond.store(0, std::memory_order_release);
 }
 
 bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& reason){
@@ -653,18 +679,15 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
         if(!isOpened()) return false;
         if(_isRunning.load(std::memory_order_acquire)) return false;
         if(_thread.joinable()){
-            const auto joinStarted = std::chrono::steady_clock::now();
             _thread.join();
-            const auto joinMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - joinStarted).count();
-            if(joinMs >= 100){
-                CameraSystem::syslog("[WARN] Previous camera grab worker join took "
-                    + std::to_string(joinMs) + " ms before re-arm.", true);
-            }
         }
 
         const bool triggerMode = _currentCamera.TriggerMode.GetValue()
             == Basler_UniversalCameraParams::TriggerModeEnums::TriggerMode_On;
+        if(!readCaptureSettings()){
+            reason = "Camera is disconnected.";
+            return false;
+        }
         _grabErrorCount.store(0, std::memory_order_release);
         _runDelivered.store(0, std::memory_order_release);
         _runFailed.store(0, std::memory_order_release);
@@ -680,15 +703,7 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
         _frameTarget.store(frames, std::memory_order_release);
         _frameSeq.store(0, std::memory_order_release);
 
-        CameraSystem::syslog("[DEBUG] Grab armed: targetFrames=" + std::to_string(frames)
-            + ", triggerMode=" + (triggerMode ? "On" : "Off")
-            + ", strategy=" + (triggerMode ? "OneByOne" : "LatestImageOnly")
-            + ", receiveLoop=worker-thread.");
-
         _thread = std::thread([this, finished = std::move(finished)]{
-            const auto workerStarted = std::chrono::steady_clock::now();
-            auto nextProgressLog = workerStarted + std::chrono::seconds(10);
-            std::chrono::milliseconds maximumCallbackTime{0};
             std::size_t slowCallbackCount = 0;
             std::size_t delivered = 0;
             std::size_t failedResults = 0;
@@ -701,18 +716,20 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                         if(grabResult->GrabSucceeded()){
                             auto seq = _frameSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
                             _runDelivered.fetch_add(1, std::memory_order_relaxed);
-                            const auto captureFacts = captureFactsFromGrabResult(grabResult);
+                            auto captureFacts = captureFactsFromGrabResult(grabResult);
+                            captureFacts.camera = _identity;
+                            captureFacts.ticksPerSecond = _ticksPerSecond.load(std::memory_order_acquire);
                             const auto callbackStarted = std::chrono::steady_clock::now();
                             if(_streamKind.load(std::memory_order_acquire) == StreamKind::MultiPart3D){
                                 try{
                                     auto container = grabResult->GetDataContainer();
                                     dispatchCallbacks(_grab3DCallbackMutex, _grab3DCallbacks, container, seq, captureFacts);
                                 }catch(const GenericException &e){
-                                    CameraSystem::syslog(std::string("[WARN] [Camera System] GetDataContainer exception: ") + e.GetDescription(), true);
+                                    CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.GetDescription(), true);
                                 }catch(const std::exception &e){
-                                    CameraSystem::syslog(std::string("[WARN] [Camera System] GetDataContainer std::exception: ") + e.what(), true);
+                                    CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.what(), true);
                                 }catch(...){
-                                    CameraSystem::syslog("[WARN] [Camera System] GetDataContainer unknown exception", true);
+                                    CameraSystem::syslog("GetDataContainer failed with an unknown exception.", true);
                                 }
                             }else{
                                 CPylonImage image;
@@ -722,31 +739,16 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
 
                             const auto callbackTime = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - callbackStarted);
-                            maximumCallbackTime = std::max(maximumCallbackTime, callbackTime);
                             if(callbackTime >= std::chrono::milliseconds(500)){
                                 ++slowCallbackCount;
                                 if(slowCallbackCount <= 3 || slowCallbackCount % 100 == 0){
-                                    CameraSystem::syslog("[WARN] Grab callback backpressure: frame="
-                                        + std::to_string(seq) + ", callbackMs="
-                                        + std::to_string(callbackTime.count()) + ", slowCount="
-                                        + std::to_string(slowCallbackCount) + ".", true);
+                                    CameraSystem::syslog(getConnectedCameraName() + ": processing frame "
+                                        + std::to_string(seq) + " took " + std::to_string(callbackTime.count())
+                                        + " ms (" + std::to_string(slowCallbackCount) + " slow frames).", true);
                                 }
                             }
 
                             ++delivered;
-                            const auto now = std::chrono::steady_clock::now();
-                            if(now >= nextProgressLog){
-                                const auto progressMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    now - workerStarted).count();
-                                CameraSystem::syslog("[DEBUG] Grab worker progress: frames="
-                                    + std::to_string(delivered) + ", failed="
-                                    + std::to_string(_runFailed.load(std::memory_order_relaxed))
-                                    + ", fps=" + fpsText(delivered, progressMs)
-                                    + ", lastCallbackMs="
-                                    + std::to_string(callbackTime.count()) + ", maxCallbackMs="
-                                    + std::to_string(maximumCallbackTime.count()) + ".");
-                                nextProgressLog = now + std::chrono::seconds(10);
-                            }
 
                             auto target = _frameTarget.load(std::memory_order_acquire);
                             if(target !=0 && delivered >= target){
@@ -760,7 +762,7 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                                 const auto cameraName = getConnectedCameraName();
                                 const auto errorDescription = grabResult->GetErrorDescription();
                                 CameraSystem::syslog(
-                                    "[WARN] Incomplete grab result camera="
+                                    "Incomplete grab result camera="
                                         + (cameraName.empty() ? "<unknown>" : cameraName)
                                         + " errorCode=" + std::to_string(grabResult->GetErrorCode())
                                         + " description=" + std::string(errorDescription.c_str())
@@ -773,7 +775,7 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                         if (CameraGrabDiagnostics::shouldReportFailure(failedResults)) {
                             const auto cameraName = getConnectedCameraName();
                             CameraSystem::syslog(
-                                "[WARN] Grab result timeout/no result camera="
+                                "Grab result timeout/no result camera="
                                     + (cameraName.empty() ? "<unknown>" : cameraName)
                                     + " failureCount=" + std::to_string(failedResults) + ".",
                                 true);
@@ -800,26 +802,17 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
             try{
                 if(_currentCamera.IsGrabbing()) _currentCamera.StopGrabbing();
             }catch(const GenericException &e){
-                CameraSystem::syslog(std::string("[WARN] StopGrabbing cleanup failed: ")
+                CameraSystem::syslog(std::string("StopGrabbing cleanup failed: ")
                     + e.GetDescription(), true);
             }catch(const std::exception &e){
-                CameraSystem::syslog(std::string("[WARN] StopGrabbing cleanup failed: ")
+                CameraSystem::syslog(std::string("StopGrabbing cleanup failed: ")
                     + e.what(), true);
             }
-            const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - workerStarted).count();
-            CameraSystem::syslog("[DEBUG] Grab worker finished: frames="
-                + std::to_string(delivered) + ", failed="
-                + std::to_string(_runFailed.load(std::memory_order_relaxed))
-                + ", fps=" + fpsText(delivered, elapsedMs)
-                + ", elapsedMs=" + std::to_string(elapsedMs)
-                + ", maxCallbackMs=" + std::to_string(maximumCallbackTime.count())
-                + ", slowCallbacks=" + std::to_string(slowCallbackCount) + ".");
             if (finished) {
                 try {
                     finished(delivered, stoppedByRequest, failureReason);
                 } catch (...) {
-                    CameraSystem::syslog("[WARN] Grab completion callback failed.", true);
+                    CameraSystem::syslog("Grab completion callback failed.", true);
                 }
             }
         });
@@ -843,9 +836,9 @@ void Camera::abandonGrabStart(){
         GenApi::CIntegerPtr locked(_currentCamera.GetNodeMap().GetNode("TLParamsLocked"));
         if(locked.IsValid() && GenApi::IsWritable(locked)) locked->SetValue(0);
     }catch(const GenericException &e){
-        CameraSystem::syslog(std::string("[WARN] Cleanup of a failed grab start failed: ") + e.GetDescription(), true);
+        CameraSystem::syslog(std::string("Cleanup of a failed grab start failed: ") + e.GetDescription(), true);
     }catch(const std::exception &e){
-        CameraSystem::syslog(std::string("[WARN] Cleanup of a failed grab start failed: ") + e.what(), true);
+        CameraSystem::syslog(std::string("Cleanup of a failed grab start failed: ") + e.what(), true);
     }
 }
 
@@ -874,11 +867,6 @@ CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction ac
     }
 
     result.modeChanged = result.previousMode != result.currentMode;
-    if (result.modeChanged) {
-        CameraSystem::syslog("[Info " + std::to_string(_allottedNumber)
-            + "] AcquisitionMode changed for " + acquisitionActionName(action) + ": "
-            + result.previousMode + " -> " + result.currentMode + ".");
-    }
 
     const size_t frames = action == CameraAcquisitionAction::Single ? 1U : 0U;
     std::string refusal;
@@ -1016,12 +1004,7 @@ void Camera::stopLocked(){
         requestStop();
 
         if(_thread.joinable() && _thread.get_id() != std::this_thread::get_id()){
-            const auto joinStarted = std::chrono::steady_clock::now();
             _thread.join();
-            const auto joinMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now() - joinStarted).count();
-            CameraSystem::syslog("[DEBUG] Camera stop joined grab worker in "
-                + std::to_string(joinMs) + " ms.");
         }
     }catch(const GenericException &e){
         CameraSystem::syslog(e.GetDescription(),true);
@@ -1112,23 +1095,14 @@ void Camera::clearNodeUpdatedCallbacks()
     clearCallbacks(_nodeCallbackMutex, _nodeCallbacks);
 }
 
-void Camera::OnAttached(CInstantCamera &camera){
-    auto from = "[Info " + to_string(_allottedNumber)  +"] " + safeCameraName(camera, getConnectedCameraName());
-    CameraSystem::syslog(from + " attached.");
-}
-
 void Camera::OnDetached(CInstantCamera &camera){
     _deviceAvailable.store(false, std::memory_order_release);
-    auto from = "[Info " + to_string(_allottedNumber)  +"] ";
-    CameraSystem::syslog(from + "Detached.");
 }
 
 void Camera::OnDestroyed(CInstantCamera &camera){
     requestStop();
     _deviceAvailable.store(false, std::memory_order_release);
     resetAcquisitionCapabilities("Camera is disconnected.");
-    auto from = "[Info " + to_string(_allottedNumber)  +"] ";
-    CameraSystem::syslog(from + "Device destroyed.");
     dispatchCallbacks(_statusMutex, _statusObservers, GrabbingStatus, false);
     dispatchCallbacks(_statusMutex, _statusObservers, ConnectionStatus, false);
 }
@@ -1140,13 +1114,10 @@ void Camera::OnOpened(CInstantCamera &camera){
 void Camera::OnClosed(CInstantCamera &camera){
     _deviceAvailable.store(false, std::memory_order_release);
     resetAcquisitionCapabilities("Camera is disconnected.");
-    const auto cameraName = safeCameraName(camera, getConnectedCameraName());
     {
         std::lock_guard<std::mutex> lock(_connectionStateMutex);
         _connectedCameraName.clear();
     }
-    auto from = "[Info " + to_string(_allottedNumber)  +"] " + cameraName;
-    CameraSystem::syslog(from + " closed.");
     dispatchCallbacks(_statusMutex, _statusObservers, ConnectionStatus, false);
 }
 
@@ -1159,22 +1130,16 @@ void Camera::OnCameraDeviceRemoved(CInstantCamera &camera){
         std::lock_guard<std::mutex> lock(_connectionStateMutex);
         _connectedCameraName.clear();
     }
-    auto from = "[Info " + to_string(_allottedNumber)  +"] " + cameraName;
-    CameraSystem::syslog(from + " removed physically.");
     dispatchCallbacks(_statusMutex, _statusObservers, GrabbingStatus, false);
     dispatchCallbacks(_statusMutex, _statusObservers, ConnectionStatus, false);
     dispatchCallbacks(_removedCallbackMutex, _removedCallbacks, cameraName);
 }
 
 void Camera::OnGrabStarted(CInstantCamera &camera){
-    auto from = "[Info " + to_string(_allottedNumber)  +"] " + safeCameraName(camera, getConnectedCameraName());
-    CameraSystem::syslog(from + " started grabbing.");
     dispatchCallbacks(_statusMutex, _statusObservers, GrabbingStatus, true);
 }
 
 void Camera::OnGrabStopped(CInstantCamera &camera){
-    auto from = "[Info " + to_string(_allottedNumber)  +"] " + safeCameraName(camera, getConnectedCameraName());
-    CameraSystem::syslog(from + " stopped grabbing.");
     dispatchCallbacks(_statusMutex, _statusObservers, GrabbingStatus, false);
 }
 
@@ -1185,7 +1150,7 @@ void Camera::OnGrabError(CInstantCamera& camera, const char* errorMessage)
 
     const auto cameraName = safeCameraName(camera, getConnectedCameraName());
     CameraSystem::syslog(
-        "[WARN] Camera grab error camera="
+        "Camera grab error camera="
             + (cameraName.empty() ? "<unknown>" : cameraName)
             + " failureCount=" + std::to_string(failureCount)
             + " description=" + (errorMessage ? errorMessage : "<none>") + ".",
@@ -1224,8 +1189,6 @@ void Camera::markOpened(CInstantCamera& camera)
     }
     if(wasAvailable) return;
 
-    auto from = "[Info " + to_string(_allottedNumber)  +"] " + cameraName;
-    CameraSystem::syslog(from + " opened.");
     dispatchCallbacks(_statusMutex, _statusObservers, ConnectionStatus, true);
 }
 

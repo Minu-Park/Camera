@@ -26,20 +26,41 @@ using namespace Pylon;
 using namespace std;
 
 class CameraSystem;
-/** @brief Native pylon chunk facts read from one grab result; absent when unavailable. */
+/** @brief Who captured; none of it can change while the camera is connected. */
+struct CameraIdentity {
+    std::string vendor;
+    std::string model;
+    std::string serialNumber;
+};
+/** @brief What is known about the capture of one grab result; absent when the camera did not say. */
 struct CameraCaptureFacts {
     /** Native ChunkFrameID; zero is a valid identifier and negative sentinels are omitted. */
     std::optional<std::uint64_t> frameId;
-    /** Native chunk timestamp in camera ticks; zero is valid and negative sentinels are omitted. */
+    /** Device time in camera ticks; zero is valid and negative sentinels are omitted. */
     std::optional<std::uint64_t> timestampTicks;
+    /** Ticks of timestampTicks per second; zero when the camera does not tell. */
+    std::uint64_t ticksPerSecond = 0;
+    /** Exposure time of this frame in microseconds. Only chunk data tells it. */
+    std::optional<double> exposureTimeUs;
+    CameraIdentity camera;
 
     /**
      * @brief Applies the signed-chunk rule without borrowing the grab result.
-     * @details A missing node or a negative sentinel omits that fact. Zero stays present.
+     * @details A missing node or a negative sentinel omits that fact. A zero id and time stay
+     * present; an exposure time has to be a positive number.
      */
     [[nodiscard]] static CameraCaptureFacts fromChunkValues(
         std::optional<std::int64_t> rawFrameId,
-        std::optional<std::int64_t> rawTimestampTicks) noexcept;
+        std::optional<std::int64_t> rawTimestampTicks,
+        std::optional<double> rawExposureTimeUs = std::nullopt) noexcept;
+    /**
+     * @brief Tick frequency of the camera clock.
+     * @details GigE cameras report GevTimestampTickFrequency. USB3 Vision cameras have no such
+     * feature and count nanoseconds. Zero for every other camera that reports none.
+     */
+    [[nodiscard]] static std::uint64_t timestampTickFrequency(
+        std::optional<std::int64_t> gevTimestampTickFrequency,
+        const std::string& deviceClass) noexcept;
 };
 /** @brief Live producer counters for the Camera device statusbar. */
 struct CameraRuntimeDiagnostics {
@@ -183,6 +204,11 @@ public:
     [[nodiscard]] CameraAcquisitionCapabilities acquisitionCapabilities() const;
     /** @brief Refreshes the cached Single availability through the existing feature admission. */
     void refreshAcquisitionCapabilities();
+    /**
+     * @brief Gives no tick frequency to further frames until the next start reads it again.
+     * @note Call before writing a feature that switches the camera clock, such as PTP.
+     */
+    void forgetTimestampTickFrequency() noexcept;
     /** Requests stop and joins the frame-receive worker. */
     void stop();
     /** Requests worker stop without joining the caller. */
@@ -269,6 +295,9 @@ private:
     std::atomic<std::uint64_t> _runDelivered{0};
     std::atomic<std::uint64_t> _runFailed{0};
     std::atomic<StreamKind> _streamKind{StreamKind::Image2D};
+    /** Written while connecting, before any grab worker reads it. */
+    CameraIdentity _identity;
+    std::atomic<std::uint64_t> _ticksPerSecond{0};
     std::vector<std::string> _registeredNodeEventNames;
     mutable std::mutex _scene3DProfileMutex;
     PylonScene3DProfile _scene3DProfile;
@@ -284,6 +313,11 @@ private:
      * @return `true` when the grab worker started.
      */
     bool grab(size_t frames, GrabRunFinished finished, std::string& reason);
+    /**
+     * @brief Reads once per start what frames need and the camera does not send with them.
+     * @return `false` while disconnected.
+     */
+    bool readCaptureSettings();
     /** @brief Leaves the camera ready for another start after pylon refused one. */
     void abandonGrabStart();
     /** @brief Writes AcquisitionMode and refreshes the cached Single availability. */
@@ -314,7 +348,6 @@ private:
 
 protected:
     // Pylon::CConfigurationEventHandler functions
-    void OnAttached(Pylon::CInstantCamera& camera) override;
     void OnDetached(Pylon::CInstantCamera& camera) override;
     void OnDestroyed(Pylon::CInstantCamera& camera) override;
     void OnOpened(Pylon::CInstantCamera& camera) override;

@@ -425,7 +425,6 @@ static void verifyCompanionRows(const PylonGraphicsFrameAdapter& pylon)
             if (stereo) {
                 PylonScene3DProfile profile;
                 profile.family = PylonScene3DProfile::DeviceFamily::StereoMini;
-                profile.colorRegisteredToRange = true;
                 CameraStereoParts parts;
                 parts.range = {xyz, sizeof(xyz), 2, 2, sizeof(xyz) / 2, 0, Pylon::PixelType_Coord3D_ABC32f, 0, true, true};
                 parts.intensity = {sdk, row.readable, 2, 2, row.stride, 0, Pylon::PixelType_Mono16, 1, true, true};
@@ -444,8 +443,13 @@ static void verifyCompanionRows(const PylonGraphicsFrameAdapter& pylon)
             assert(frame && frame->hasRangeFrame() && frame->images().size() == 1U);
             assert(storage.calls == 1U && reserves == 1U);
             const auto& image = frame->images().front();
-            assert(image.descriptor.registration == GraphicsImageRegistration::RegisteredToRange);
-            assert(image.descriptor.registeredResourceId == frame->ranges().front().descriptor.id);
+            // Only the blaze intensity of these two shares the pixel grid of its range.
+            if (stereo) {
+                assert(image.descriptor.registration == GraphicsImageRegistration::Unregistered);
+            } else {
+                assert(image.descriptor.registration == GraphicsImageRegistration::RegisteredToRange);
+                assert(image.descriptor.registeredResourceId == frame->ranges().front().descriptor.id);
+            }
             assert(image.payload.width == 2 && image.payload.height == 2 && image.payload.stride == 4);
             assert(image.payload.pixelFormat == GraphicsImagePixelFormat::Mono16 && image.payload.frameSequence == 301U);
             assert(image.payload.data() && image.payload.pixels.size() == sizeof(row.expected));
@@ -780,6 +784,9 @@ int main()
                 GraphicsFrameError error = GraphicsFrameError::None;
                 auto frame = adapter.convertStereoParts(parts, stereo, budget, 100U, nullptr, &error);
                 assert(frame && frame->hasImage() && frame->hasRangeFrame());
+                // Stereo ace computes its range on the pixel grid of its color image.
+                assert((frame->images().front().descriptor.registration == GraphicsImageRegistration::RegisteredToRange)
+                    == (stereo.family == PylonScene3DProfile::DeviceFamily::StereoAce && mode == 1));
                 assert(error == GraphicsFrameError::None && budget.calls == 1U);
                 assert(budget.requested == budget.allocator->used);
                 assert(budget.allocator->reserves == 1U);
@@ -1233,6 +1240,58 @@ int main()
             == std::to_string(static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)())));
         assert(maximumFrame->images().front().descriptor.capture.time.ticks
             == static_cast<std::uint64_t>((std::numeric_limits<std::int64_t>::max)()));
+    }
+    // An exposure time is a positive number or nothing.
+    for (const double invalid : {0.0, -1.0, std::numeric_limits<double>::quiet_NaN(),
+                                 std::numeric_limits<double>::infinity()}) {
+        assert(!CameraCaptureFacts::fromChunkValues(std::nullopt, std::nullopt, invalid).exposureTimeUs);
+    }
+    // GigE cameras report their tick frequency; USB3 Vision cameras count nanoseconds.
+    assert(CameraCaptureFacts::timestampTickFrequency(125000000, Pylon::BaslerGigEDeviceClass) == 125000000U);
+    assert(CameraCaptureFacts::timestampTickFrequency(std::nullopt, Pylon::BaslerUsbDeviceClass) == 1000000000U);
+    assert(CameraCaptureFacts::timestampTickFrequency(std::nullopt, Pylon::BaslerGigEDeviceClass) == 0U);
+    assert(CameraCaptureFacts::timestampTickFrequency(0, "BaslerCamEmu") == 0U);
+    // Camera, tick frequency and exposure time reach every image and range of every conversion.
+    {
+        auto facts = CameraCaptureFacts::fromChunkValues(std::nullopt, std::int64_t{250}, 1500.5);
+        facts.ticksPerSecond = 125000000U;
+        facts.camera = {"Basler", "acA1300-60gm", "24012345"};
+        const auto described = [](const GraphicsCaptureInfo& capture) {
+            const auto* exposure = capture.attributes.find(GraphicsAttributeName::ExposureTime);
+            assert(exposure && exposure->type == GraphicsAttributeType::Real);
+            assert(exposure->real == 1500.5 && exposure->unit == "us");
+            assert(capture.camera.vendor == "Basler" && capture.camera.model == "acA1300-60gm");
+            assert(capture.camera.serialNumber == "24012345");
+            assert(capture.time.ticks == 250U && capture.time.ticksPerSecond == 125000000U);
+            assert(capture.time.nanoseconds() == std::uint64_t{2000});
+        };
+        const auto direct = adapter.convertGraphicsImageFrame(source, facts, localSource, 1U);
+        assert(direct);
+        described(direct->images().front().descriptor.capture);
+
+        const auto packed = Pylon::CPylonImage::Create(Pylon::PixelType_Mono12p, 4U, 2U);
+        const auto converted = adapter.convertGraphicsImageFrame(packed, facts, localSource, 2U);
+        assert(converted);
+        described(converted->images().front().descriptor.capture);
+
+        const float points[] = {1,2,3, 4,5,6, 7,8,9, 10,11,12};
+        BlazeRangeSource blaze;
+        blaze.coordinates = reinterpret_cast<const std::uint8_t*>(points);
+        blaze.width = blaze.height = 2;
+        blaze.coordinateStride = sizeof(points) / 2;
+        blaze.coordinateReadableBytes = sizeof(points);
+        const auto ranged = BlazeGraphicsFrameAdapter{}.convertSource(blaze, localSource, 3U, nullptr, nullptr, &facts);
+        assert(ranged && ranged->hasRangeFrame());
+        described(ranged->ranges().front().descriptor.capture);
+
+        // Without chunk data the camera is still named and no exposure time is claimed.
+        CameraCaptureFacts unknown;
+        unknown.camera = facts.camera;
+        const auto bare = adapter.convertGraphicsImageFrame(source, unknown, localSource, 4U);
+        assert(bare);
+        const auto& capture = bare->images().front().descriptor.capture;
+        assert(capture.camera.serialNumber == "24012345" && capture.attributes.empty());
+        assert(capture.time.clock == GraphicsClock::None);
     }
     return 0;
 }

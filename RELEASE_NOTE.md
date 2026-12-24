@@ -1,5 +1,11 @@
 ## Unreleased
 
+- Say which camera captured each image and range (vendor, model, serial number), how many ticks its device time has per second (GigE and USB3 Vision), and the exposure time when the camera sends it as chunk data. Cameras without the timestamp chunk now give the device time of the grab result.
+
+- Read the stereo calibration again with every capture start. It was read once while connecting, so a later change of region, binning or depth resolution gave wrong point clouds until the camera was connected again. Stereo ace color images are marked as registered to the range according to the pixel format of each frame.
+
+- Show the diagnostics of the camera module in the Playground log. They were written to the console, which the plugin does not have; routine messages are gone.
+
 - Show packed Bayer images (`BayerXX10p`, `BayerXX12p`, `BayerXX12Packed`) in color with their original samples. Their packed bytes were shown as an 8-bit monochrome image before.
 
 - Tell why pylon refused to start a capture instead of only that it did not start, and keep the connection usable: a refused `StartGrabbing()` left the camera parameters locked, so every later Single and Live was refused until the camera was connected again.

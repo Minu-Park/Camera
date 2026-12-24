@@ -279,6 +279,8 @@ private:
                     throw DeviceError("The value is not a finite number.", DeviceErrorKind::InvalidValue);
                 converted = number;
             }
+            // PTP switches the camera clock and with it the tick frequency.
+            if (name == "GevIEEE1588" || name == "PtpEnable") _camera->forgetTimestampTickFrequency();
             CameraParameters::writeValue(node, converted);
         });
         if (name == "AcquisitionMode") {
@@ -489,6 +491,14 @@ private:
 class BaslerPlugin final : public DevicePlugin
 {
 public:
+    BaslerPlugin()
+    {
+        CameraSystem::setLog([this](const std::string& message, const bool warning) {
+            log(warning ? LogLevel::Warning : LogLevel::Info, message);
+        });
+    }
+    ~BaslerPlugin() override { CameraSystem::setLog({}); }
+
     std::vector<DeviceInfo> findDevices() override
     {
         const auto system = ensureSystem();

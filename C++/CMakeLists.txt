@@ -370,6 +370,7 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
     add_library(CameraPlaygroundAdapter STATIC
         Utility/PlaygroundAdapter/BlazeGraphicsFrameAdapter.h
         Utility/PlaygroundAdapter/BlazeGraphicsFrameAdapter.cpp
+        Utility/PlaygroundAdapter/CaptureInfo.h
         Utility/PlaygroundAdapter/PackedImageRows.h
         Utility/PlaygroundAdapter/PylonAssemblyRejection.h
         Utility/PlaygroundAdapter/PylonGraphicsFrameAdapter.h

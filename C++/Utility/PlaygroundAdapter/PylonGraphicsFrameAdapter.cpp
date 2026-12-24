@@ -1,4 +1,5 @@
 #include "PylonGraphicsFrameAdapter.h"
+#include "CaptureInfo.h"
 #include "PackedImageRows.h"
 
 #include <pylon/ImageFormatConverter.h>
@@ -110,12 +111,6 @@ void recordImageRejection(
     evidence.minimumRowBytes = minimumRowBytes;
     evidence.requiredBytes = requiredBytes;
     *rejection = std::move(evidence);
-}
-
-void applyCapture(GraphicsCaptureInfo& capture, const CameraCaptureFacts& facts)
-{
-    if (facts.timestampTicks)
-        capture.time = {*facts.timestampTicks, 0U, GraphicsClock::Device};
 }
 
 void applyFrameId(GraphicsFrameBuilder& builder, const CameraCaptureFacts& facts)
@@ -523,7 +518,7 @@ void fillRgb(const CameraStereoPartView& part, const std::size_t stride, const i
     image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(plan.format);
     image->sourceFormat = static_cast<int>(part.pixelType);
     image->frameSequence = frameSequence;
-    applyCapture(image.capture(), capture);
+    CameraAdapterDetail::applyCapture(image.capture(), capture);
     return image;
 }
 
@@ -623,7 +618,7 @@ bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
     }
     image->sourceFormat = static_cast<int>(part.pixelType);
     image->frameSequence = frameSequence;
-    applyCapture(image.capture(), capture);
+    CameraAdapterDetail::applyCapture(image.capture(), capture);
     std::uint8_t* const destination = image.data();
     if (!destination) {
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::StorageRefused,
@@ -717,7 +712,7 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
     else out->declaredMonoSourceBits = sampleBits;
     out->sourceFormat = static_cast<int>(image.GetPixelType());
     out->frameSequence = frameSequence;
-    applyCapture(out.capture(), capture);
+    CameraAdapterDetail::applyCapture(out.capture(), capture);
     std::uint8_t* const destination = out.data();
     if (!destination) {
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::StorageRefused,
@@ -783,7 +778,7 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
         if (range.intensity) channels |= GraphicsRangeChannel::Intensity;
         if (range.rgb) channels |= GraphicsRangeChannel::Rgb;
         rangeHandle = builder.addRange("range", range.width, range.height, channels, "Range", "primary");
-        applyCapture(rangeHandle->capture(), capture);
+        CameraAdapterDetail::applyCapture(rangeHandle->capture(), capture);
     }
     if (isCancelled(cancelled)) return false;
     bool storageFailed = false;
@@ -869,7 +864,11 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
         view.distanceScale = 1.15;
         rangeHandle->initialView() = view;
     }
-    if (profile.colorRegisteredToRange && plan.image.present && imageHandle) {
+    // Stereo ace computes its range on the pixel grid of its color image.
+    const auto imageFormat = graphicsPixelFormat(intensityPart.pixelType);
+    const bool colorImage = imageFormat == GraphicsImagePixelFormat::RGB24 || imageFormat == GraphicsImagePixelFormat::BGR24
+        || imageFormat == GraphicsImagePixelFormat::RGBA32 || imageFormat == GraphicsImagePixelFormat::BGRA32;
+    if (ace && colorImage && plan.image.present && imageHandle) {
         auto& descriptor = imageHandle->descriptor();
         descriptor.registeredResourceId = "range";
         descriptor.registration = GraphicsImageRegistration::RegisteredToRange;

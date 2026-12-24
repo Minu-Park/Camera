@@ -3,6 +3,9 @@
 /**
  * @file PylonScene3DProfile.h
  * @brief Stream configuration facts required to decode pylon 3D frames.
+ *
+ * The family and geometry are set while connecting; the calibration values are read by every
+ * capture start.
  */
 
 #include <cmath>
@@ -26,7 +29,6 @@ struct PylonScene3DProfile
 
     DeviceFamily family = DeviceFamily::Image2D;
     GeometryKind geometry = GeometryKind::None;
-    bool colorRegisteredToRange = false;
     double coordinateScale = 0.0;
     double coordinateOffset = 0.0;
     double baseline = 0.0;

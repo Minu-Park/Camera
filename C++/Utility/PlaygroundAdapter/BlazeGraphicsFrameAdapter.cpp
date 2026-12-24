@@ -1,5 +1,6 @@
 #include "BlazeGraphicsFrameAdapter.h"
 #include "Camera.h"
+#include "CaptureInfo.h"
 #include "PackedImageRows.h"
 
 #include <algorithm>
@@ -228,12 +229,6 @@ void recordRangeRejection(std::optional<PylonRangeRejection>* rejection,
     return false;
 }
 
-void applyCapture(GraphicsCaptureInfo& capture, const CameraCaptureFacts* facts)
-{
-    if (facts && facts->timestampTicks)
-        capture.time = {*facts->timestampTicks, 0U, GraphicsClock::Device};
-}
-
 struct BlazeImagePlan
 {
     bool present = false;
@@ -396,7 +391,7 @@ bool buildBlazeToBuilder(
         image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(plan.format);
         image->sourceFormat = static_cast<int>(scalar.pixelType);
         image->frameSequence = frameSequence;
-        applyCapture(image.capture(), capture);
+        if (capture) CameraAdapterDetail::applyCapture(image.capture(), *capture);
         return image;
     };
     std::optional<GraphicsFrameBuilder::Image> intensityHandle, confidenceHandle, rawHandle;
@@ -406,7 +401,7 @@ bool buildBlazeToBuilder(
     std::optional<GraphicsFrameBuilder::Range> rangeHandle;
     if (hasRange) {
         rangeHandle = builder.addRange("range", source.width, source.height, channels, "Range", "primary");
-        applyCapture(rangeHandle->capture(), capture);
+        if (capture) CameraAdapterDetail::applyCapture(rangeHandle->capture(), *capture);
     }
     bool storageFailed = false;
     const auto recordStorage = [&]() {

@@ -35,7 +35,16 @@ The optional frame-conversion adapter is disabled by default and needs only the 
 
 The optional Playground device plugin is built by one `playground_add_device_plugin()` call against the installed Plugin SDK. Enable `CAMERA_BUILD_PLAYGROUND_PLUGIN`; it enables the adapter and links the adapter library into the `CameraPlugin` module. The plugin class derives `playground::DevicePlugin` and `playground::Device`; package identity (id `camera`, display name, subtitle, version, description, icon, 3D support and vendor runtime files) is declared in that one CMake call in `C++/CMakeLists.txt`. The same call declares `GENICAM_GENTL64_PATH` as a package environment path (`runtime`, plus `runtime/stereo-mini` when the payload contains that directory), so the host sets it before the plugin loads.
 
-The adapter reads native `ChunkFrameID` and chunk timestamp ticks (`BslChunkTimestampValue`, falling back to `ChunkTimestamp`) from the same grab result when chunk data is already enabled and available, without enabling chunks or changing camera settings. A present frame id becomes the frame's `metadata().frameId` and present timestamp ticks become each resource's `capture().time` on the device clock; missing chunks and negative sentinels are omitted while valid zero values are preserved. The adapter never rejects device data: every 2D, blaze, Stereo mini and Stereo ace part is planned at its own declared width, height and element size, copied only as far as the SDK buffer reaches with the rest zero-filled, and published even when it looks broken. A short buffer, a stride below the row size, a padded stride, an unexpected pixel format (mapped to the GE type with the same bytes per element, else raw bytes), a missing part, or a Stereo range without usable calibration (published as a raw range image) is recorded once per anomaly in a fixed-capacity per-frame record. A failing part never removes another part, and a frame is dropped only when every selected part is empty. The plugin logs each anomaly as one warning line (the host log combines repeats) and delivers the frame; when no part could be assembled it reports the frame as failed instead. A refused or oversized frame storage admission drops that frame only and the next frame tries again. No pixel payload, calibration coefficient or SDK string crosses into the log evidence, and successful conversion adds no lock or formatting work.
+The `capture()` of every image and range says what is known about the capture, without enabling chunks or changing camera settings:
+
+| Capture information | Source |
+| --- | --- |
+| Vendor, model, serial number | Device information, read while connecting |
+| Device time | `BslChunkTimestampValue`, else `ChunkTimestamp`, else the timestamp of the grab result; omitted when that is zero |
+| Tick frequency | `GevTimestampTickFrequency` read by every capture start; 1 GHz for USB3 Vision cameras; else unknown (zero) |
+| `ExposureTime` | `ChunkExposureTime` only. The parameter can be written during a capture, so it does not describe a frame |
+
+A write of `GevIEEE1588` or `PtpEnable` switches the camera clock, so the plugin calls `Camera::forgetTimestampTickFrequency()` first and frames carry an unknown frequency until the next start. A present chunk frame id becomes the frame's `metadata().frameId`; missing values and negative sentinels are omitted while valid zero ids and times are preserved. The adapter never rejects device data: every 2D, blaze, Stereo mini and Stereo ace part is planned at its own declared width, height and element size, copied only as far as the SDK buffer reaches with the rest zero-filled, and published even when it looks broken. A short buffer, a stride below the row size, a padded stride, an unexpected pixel format (mapped to the GE type with the same bytes per element, else raw bytes), a missing part, or a Stereo range without usable calibration (published as a raw range image) is recorded once per anomaly in a fixed-capacity per-frame record. A failing part never removes another part, and a frame is dropped only when every selected part is empty. The plugin logs each anomaly as one warning line (the host log combines repeats) and delivers the frame; when no part could be assembled it reports the frame as failed instead. A refused or oversized frame storage admission drops that frame only and the next frame tries again. No pixel payload, calibration coefficient or SDK string crosses into the log evidence, and successful conversion adds no lock or formatting work.
 
 ## SDK discovery validation
 
@@ -55,6 +64,12 @@ python path/to/Camera/C++/Tests/test_pylon_discovery.py --work-dir build/pylon-d
 ```
 
 The synthetic SDK-layout cases cover Linux default/custom prefixes, explicit config directories, config preference over a find module, module-only SDKs, missing SDKs, Windows find modules, macOS framework targets with root and CMake-directory hints, macOS hints that miss headers or targets, and a consumer-provided SDK target. These checks do not compile vendor headers or establish native Linux/macOS or device acceptance.
+
+## Diagnostics and calibration
+
+The core writes nothing to the console. `CameraSystem::setLog()` sets who receives its warnings and notices; the plugin passes them to the Playground log. Without a receiver they are dropped.
+
+The stereo calibration of `scene3DProfile()` (scale, offset, baseline, focal length, principal point) follows the region, binning and depth resolution. Every capture start reads it again from the `Disparity` component (Stereo ace) or the `Range` component (Stereo mini) at `CoordinateC`, and puts the selectors back. A change during a capture takes effect with the next start.
 
 ## Acquisition Contract
 
