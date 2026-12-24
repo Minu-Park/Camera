@@ -1224,14 +1224,14 @@ int main()
 
         auto zeroFrame = adapter.convertGraphicsImageFrame(source, zero, localSource, 99U);
         assert(zeroFrame && zeroFrame->hasImage());
-        assert(zeroFrame->metadata().frameId == "0");
+        assert(zeroFrame->metadata().frameId == "0" && zeroFrame->metadata().frameIndex == std::uint64_t{0});
         assert(zeroFrame->images().front().payload.frameSequence == 99U);
         const auto& zeroCapture = zeroFrame->images().front().descriptor.capture;
         assert(zeroCapture.time.ticks == 0U && zeroCapture.time.clock == GraphicsClock::Device);
 
         auto emptyFrame = adapter.convertGraphicsImageFrame(source, {}, localSource, 100U);
         assert(emptyFrame && emptyFrame->hasImage());
-        assert(emptyFrame->metadata().frameId.empty());
+        assert(emptyFrame->metadata().frameId.empty() && !emptyFrame->metadata().frameIndex);
         assert(emptyFrame->images().front().payload.frameSequence == 100U);
         assert(emptyFrame->images().front().descriptor.capture.time.clock == GraphicsClock::None);
 

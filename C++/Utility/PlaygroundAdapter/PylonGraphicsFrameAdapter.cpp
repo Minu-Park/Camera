@@ -115,7 +115,9 @@ void recordImageRejection(
 
 void applyFrameId(GraphicsFrameBuilder& builder, const CameraCaptureFacts& facts)
 {
-    if (facts.frameId) builder.metadata().frameId = std::to_string(*facts.frameId);
+    if (!facts.frameId) return;
+    builder.metadata().frameId = std::to_string(*facts.frameId);
+    builder.metadata().frameIndex = *facts.frameId;
 }
 
 [[nodiscard]] bool isCancelled(const std::atomic<bool>* cancelled) noexcept
