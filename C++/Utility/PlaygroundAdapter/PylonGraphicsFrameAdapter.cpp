@@ -722,12 +722,12 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
         return false;
     }
     const auto destinationBytes = rowBytes * image.GetHeight();
-    std::memset(destination, 0, destinationBytes);
     try {
         converter.Convert(destination, destinationBytes, image.GetBuffer(), image.GetImageSize(), sourceType,
                           image.GetWidth(), image.GetHeight(), image.GetPaddingX(), image.GetOrientation());
     } catch (const Pylon::GenericException&) {
-        // The conversion failed; the zero-filled image is published and the failure is counted.
+        // A black image is published instead of half a conversion, and the failure is counted.
+        std::memset(destination, 0, destinationBytes);
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::UnsupportedConversion);
     }
     if (sampleBits > 0U && sampleBits < 16U)
