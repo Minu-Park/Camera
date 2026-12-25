@@ -1,4 +1,5 @@
 #include "Camera.h"
+#include "FixedBufferFactory.h"
 #include "CameraSystem.h"
 #include "CameraGrabDiagnostics.h"
 
@@ -634,6 +635,12 @@ void Camera::clearGrab3DCallbacks()
     clearCallbacks(_grab3DCallbackMutex, _grab3DCallbacks);
 }
 
+void Camera::setFixedBufferHooks(CameraFixedBufferHooks hooks)
+{
+    std::lock_guard<std::mutex> lock(_fixedBufferHooksMutex);
+    _fixedBufferHooks = std::move(hooks);
+}
+
 void Camera::configureStreamForConnectedCamera()
 {
     _streamKind.store(StreamKind::Image2D, std::memory_order_release);
@@ -737,6 +744,18 @@ void Camera::forgetTimestampTickFrequency() noexcept
 }
 
 bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& reason){
+    CameraFixedBufferHooks fixedHooks;
+    std::shared_ptr<FixedBufferFactory> fixedFactory;
+    auto cleanupFixed = [&] {
+        if (fixedFactory) {
+            fixedFactory->releaseAllInFlight();
+            try { _currentCamera.SetBufferFactory(nullptr); } catch (...) {}
+            if (fixedHooks.releaseAll) {
+                try { fixedHooks.releaseAll(); } catch (...) {}
+            }
+            fixedFactory.reset();
+        }
+    };
     try{
         if(!isOpened()) return false;
         if(_isRunning.load(std::memory_order_acquire)) return false;
@@ -753,19 +772,79 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
         _grabErrorCount.store(0, std::memory_order_release);
         _runDelivered.store(0, std::memory_order_release);
         _runFailed.store(0, std::memory_order_release);
-        if(triggerMode){
-            _currentCamera.MaxNumBuffer = 30;
-            _currentCamera.StartGrabbing(GrabStrategy_OneByOne, GrabLoop_ProvidedByUser);
-        }else{
-            _currentCamera.MaxNumBuffer = 6;
-            _currentCamera.StartGrabbing(GrabStrategy_LatestImageOnly, GrabLoop_ProvidedByUser);
+
+        {
+            std::lock_guard<std::mutex> lock(_fixedBufferHooksMutex);
+            fixedHooks = _fixedBufferHooks;
+        }
+        const std::size_t minimumBuffers = triggerMode ? 30U : 6U;
+        const Pylon::EGrabStrategy strategy = triggerMode ? GrabStrategy_OneByOne : GrabStrategy_LatestImageOnly;
+
+        if (_streamKind.load(std::memory_order_acquire) == StreamKind::Image2D
+            && fixedHooks.acquire && fixedHooks.deliver && fixedHooks.supportsPixelType) {
+            Pylon::EPixelType currentPixelType = Pylon::PixelType_Undefined;
+            std::size_t payloadBytes = 0U;
+            bool eligible = false;
+            try {
+                accessFeatures([&](GenApi::INodeMap& nodeMap, std::uint64_t) {
+                    auto* fmtNode = nodeMap.GetNode("PixelFormat");
+                    auto* payloadNode = nodeMap.GetNode("PayloadSize");
+                    if (!fmtNode || !GenApi::IsReadable(fmtNode)
+                        || !payloadNode || !GenApi::IsReadable(payloadNode)) return;
+                    const std::string symbolic = GenApi::CEnumerationPtr(fmtNode)->ToString().c_str();
+                    currentPixelType = Pylon::CPixelTypeMapper::GetPylonPixelTypeByName(symbolic.c_str());
+                    const std::int64_t rawPayload = GenApi::CIntegerPtr(payloadNode)->GetValue();
+                    if (rawPayload > 0 && fixedHooks.supportsPixelType(currentPixelType)) {
+                        payloadBytes = static_cast<std::size_t>(rawPayload);
+                        eligible = true;
+                    }
+                });
+            } catch (...) {
+                eligible = false;
+            }
+            if (eligible && payloadBytes > 0U) {
+                auto factory = std::make_shared<FixedBufferFactory>();
+                std::weak_ptr<FixedBufferFactory> weakFactory(factory);
+                auto addresses = fixedHooks.acquire(payloadBytes, minimumBuffers,
+                    [weakFactory](const std::size_t index) {
+                        if (const auto live = weakFactory.lock()) live->releaseBuffer(index);
+                    });
+                if (addresses.size() >= minimumBuffers) {
+                    factory->configure(std::move(addresses), payloadBytes);
+                    fixedFactory = std::move(factory);
+                } else if (!addresses.empty() && fixedHooks.releaseAll) {
+                    try { fixedHooks.releaseAll(); } catch (...) {}
+                }
+            }
+        }
+
+        if (fixedFactory) {
+            try {
+                _currentCamera.SetBufferFactory(fixedFactory.get(), Pylon::Cleanup_None);
+                _currentCamera.MaxNumBuffer = static_cast<std::int64_t>(fixedFactory->size());
+                _currentCamera.StartGrabbing(strategy, GrabLoop_ProvidedByUser);
+            } catch (const GenericException& e) {
+                CameraSystem::syslog(std::string("Fixed buffer StartGrabbing failed, falling back to copy: ")
+                    + e.GetDescription(), true);
+                try { if (_currentCamera.IsGrabbing()) _currentCamera.StopGrabbing(); } catch (...) {}
+                cleanupFixed();
+                _currentCamera.SetBufferFactory(nullptr);
+                _currentCamera.MaxNumBuffer = static_cast<std::int64_t>(minimumBuffers);
+                _currentCamera.StartGrabbing(strategy, GrabLoop_ProvidedByUser);
+            }
+        } else {
+            _currentCamera.SetBufferFactory(nullptr);
+            _currentCamera.MaxNumBuffer = static_cast<std::int64_t>(minimumBuffers);
+            _currentCamera.StartGrabbing(strategy, GrabLoop_ProvidedByUser);
         }
 
         _isRunning.store(true, std::memory_order_release);
         _frameTarget.store(frames, std::memory_order_release);
         _frameSeq.store(0, std::memory_order_release);
 
-        _thread = std::thread([this, finished = std::move(finished)]{
+        _thread = std::thread([this, finished = std::move(finished),
+                               fixedFactory = std::move(fixedFactory),
+                               fixedHooks = std::move(fixedHooks)]() mutable {
             std::size_t slowCallbackCount = 0;
             std::size_t delivered = 0;
             std::size_t failedResults = 0;
@@ -792,6 +871,27 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                                     CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.what(), true);
                                 }catch(...){
                                     CameraSystem::syslog("GetDataContainer failed with an unknown exception.", true);
+                                }
+                            }else if(fixedFactory && fixedHooks.deliver){
+                                const auto index = static_cast<std::size_t>(grabResult->GetBufferContext());
+                                const bool matchesFixed = index < fixedFactory->size()
+                                    && fixedFactory->addressOf(index) == grabResult->GetBuffer();
+                                if (matchesFixed) {
+                                    // Retain BEFORE deliver so a synchronous reuse(index) inside deliver finds it.
+                                    fixedFactory->retainInFlight(index, grabResult);
+                                    bool handedOff = false;
+                                    try {
+                                        handedOff = fixedHooks.deliver(grabResult, index, seq, captureFacts);
+                                    } catch (...) {
+                                        handedOff = false;
+                                    }
+                                    // Drop local loop handle before next RetrieveResult; factory holds it until reuse.
+                                    grabResult.Release();
+                                    if (!handedOff) fixedFactory->releaseBuffer(index);
+                                } else {
+                                    CPylonImage image;
+                                    image.AttachGrabResultBuffer(grabResult);
+                                    dispatchCallbacks(_grabCallbackMutex, _grabCallbacks, image, seq, captureFacts);
                                 }
                             }else{
                                 CPylonImage image;
@@ -870,6 +970,16 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                 CameraSystem::syslog(std::string("StopGrabbing cleanup failed: ")
                     + e.what(), true);
             }
+            // Release every retained CGrabResultPtr after StopGrabbing() so pylon invokes FreeBuffer()
+            // for all buffers BEFORE detaching the factory and destroying host FrameBuffers.
+            if (fixedFactory) {
+                fixedFactory->releaseAllInFlight();
+                try { _currentCamera.SetBufferFactory(nullptr); } catch (...) {}
+                if (fixedHooks.releaseAll) {
+                    try { fixedHooks.releaseAll(); } catch (...) {}
+                }
+                fixedFactory.reset();
+            }
             if (finished) {
                 try {
                     finished(delivered, stoppedByRequest, failureReason);
@@ -885,6 +995,7 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
         reason = e.what();
     }
     abandonGrabStart();
+    cleanupFixed();
     CameraSystem::syslog("Camera grab start failed: " + reason, true);
     return false;
 }

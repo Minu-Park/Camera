@@ -40,6 +40,21 @@ struct CameraStereoParts { CameraStereoPartView intensity, range, disparity; };
 class PylonGraphicsFrameAdapter final
 {
 public:
+    /** @brief True when @p pixelType matches GraphicsFrame's exact layout for zero-copy fixed buffers. */
+    [[nodiscard]] static bool supportsDirectFixedBuffer(Pylon::EPixelType pixelType) noexcept;
+
+    /**
+     * @brief Adds one 2D grab result already residing in a fixed buffer directly to @p builder without copying.
+     * @return False when the grab result does not match a direct zero-copy layout (caller may fall back to copy).
+     */
+    [[nodiscard]] bool addDirectImageToBuilder(
+        const Pylon::CGrabResultPtr& result,
+        GraphicsFrameBuilder& builder,
+        const CameraCaptureFacts& capture = {},
+        std::uint64_t frameSequence = 0U,
+        std::optional<PylonImageRejection>* rejection = nullptr,
+        const std::atomic<bool>* cancelled = nullptr) const;
+
     /** Adds one converted 2D pylon image to @p builder. */
     [[nodiscard]] bool convertGraphicsImageToBuilder(
         const Pylon::CPylonImage& image,

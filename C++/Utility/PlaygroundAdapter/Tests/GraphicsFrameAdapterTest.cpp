@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "PylonGraphicsFrameAdapter.h"
+#include "FixedBufferFactory.h"
 
 using GraphicsAllocation = graphics_frame_detail::GraphicsAllocation;
 using GraphicsAllocationOrigin = graphics_frame_detail::GraphicsAllocationOrigin;
@@ -1423,6 +1424,72 @@ int main()
         const auto& capture = bare->images().front().descriptor.capture;
         assert(capture.camera.serialNumber == "24012345" && capture.attributes.empty());
         assert(capture.time.clock == GraphicsClock::None);
+    }
+
+    // Fixed-buffer direct format selection and IBufferFactory invariants.
+    {
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono8));
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono10));
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono12));
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono16));
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_RGB8packed));
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BGR8packed));
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_RGBA8packed));
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BGRA8packed));
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG8));
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG16));
+        // Packed, 10/12/14-bit Bayer (GE packs Bayer10/12/14 tightly), and planar formats stay on the copy path.
+        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG10));
+        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG12));
+        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono10p));
+        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono10packed));
+        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono12p));
+        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono12packed));
+        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG10p));
+        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG12p));
+        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_RGB8planar));
+        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_YUV422packed));
+
+        FixedBufferFactory factory;
+        std::array<std::uint8_t, 128> buf0{};
+        std::array<std::uint8_t, 128> buf1{};
+        factory.configure({buf0.data(), buf1.data()}, 128U);
+        assert(factory.size() == 2U);
+
+        // Oversized request throws (never returns nullptr).
+        bool threwOversize = false;
+        try {
+            void* ptr = nullptr;
+            std::intptr_t ctx = -1;
+            factory.AllocateBuffer(256U, &ptr, ctx);
+        } catch (const std::bad_alloc&) {
+            threwOversize = true;
+        }
+        assert(threwOversize);
+
+        void* p0 = nullptr; std::intptr_t c0 = -1;
+        void* p1 = nullptr; std::intptr_t c1 = -1;
+        factory.AllocateBuffer(128U, &p0, c0);
+        factory.AllocateBuffer(128U, &p1, c1);
+        assert(factory.allocatedCount() == 2U);
+        assert(p0 == factory.addressOf(static_cast<std::size_t>(c0)));
+        assert(p1 == factory.addressOf(static_cast<std::size_t>(c1)));
+        assert(c0 != c1);
+
+        // Exhaustion throws std::bad_alloc.
+        bool threwExhausted = false;
+        try {
+            void* ptr = nullptr;
+            std::intptr_t ctx = -1;
+            factory.AllocateBuffer(64U, &ptr, ctx);
+        } catch (const std::bad_alloc&) {
+            threwExhausted = true;
+        }
+        assert(threwExhausted);
+
+        factory.FreeBuffer(p0, c0);
+        factory.FreeBuffer(p1, c1);
+        assert(factory.freedCount() == 2U);
     }
     return 0;
 }

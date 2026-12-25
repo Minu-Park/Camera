@@ -24,6 +24,7 @@ set(HEADERS
     CameraDiscoveryDiagnostics.h
     CameraGrabDiagnostics.h
     CameraSystem.h
+    FixedBufferFactory.h
     PylonScene3DProfile.h
 )
 set(SOURCES

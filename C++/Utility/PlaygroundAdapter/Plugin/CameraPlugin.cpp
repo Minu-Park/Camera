@@ -312,6 +312,27 @@ private:
                    const CameraCaptureFacts& facts) {
                 onGrab3D(container, sequence, facts);
             });
+        CameraFixedBufferHooks fixedHooks;
+        fixedHooks.supportsPixelType = [](const Pylon::EPixelType type) {
+            return PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(type);
+        };
+        fixedHooks.acquire = [this](const std::size_t payloadBytes, const std::size_t minimumBuffers,
+                                    std::function<void(std::size_t)> releaseBuffer) -> std::vector<void*> {
+            _fixedBuffers = frameBuffers(payloadBytes, minimumBuffers, std::move(releaseBuffer), 0U);
+            if (!_fixedBuffers) return {};
+            std::vector<void*> addresses;
+            addresses.reserve(_fixedBuffers.size());
+            for (std::size_t i = 0; i < _fixedBuffers.size(); ++i) addresses.push_back(_fixedBuffers.data(i));
+            return addresses;
+        };
+        fixedHooks.deliver = [this](const Pylon::CGrabResultPtr& result, const std::size_t bufferIndex,
+                                    const std::size_t sequence, const CameraCaptureFacts& facts) -> bool {
+            return onGrab2DFixed(result, bufferIndex, sequence, facts);
+        };
+        fixedHooks.releaseAll = [this] {
+            _fixedBuffers = {};
+        };
+        _camera->setFixedBufferHooks(std::move(fixedHooks));
         // Node and removal callbacks run on pylon threads under pylon locks. Behind the
         // fence they only post (parameterChanged, runLater, deviceLost), never wait.
         _nodeCallbackId = _camera->registerNodeUpdatedCallback(
@@ -355,6 +376,8 @@ private:
         }
         if (_grabCallbackId != 0) camera->deregisterGrabCallback(_grabCallbackId);
         if (_grab3DCallbackId != 0) camera->deregisterGrab3DCallback(_grab3DCallbackId);
+        camera->setFixedBufferHooks({});
+        _fixedBuffers = {};
         if (_nodeCallbackId != 0) camera->deregisterNodeUpdatedCallback(_nodeCallbackId);
         if (_removedCallbackId != 0) camera->deregisterDeviceRemovedCallback(_removedCallbackId);
         _state->close();
@@ -397,6 +420,39 @@ private:
         if (evidence.reason == PylonRangeRejection::Reason::StorageRefused) return; // deliver() reports it.
         log(LogLevel::Warning,
             "Camera range frame anomaly: " + std::string(rangeReasonText(evidence.reason)) + ".");
+    }
+
+    bool onGrab2DFixed(const Pylon::CGrabResultPtr& result, const std::size_t bufferIndex,
+                       const std::size_t sequence, const CameraCaptureFacts& facts)
+    {
+        if (_cancelled.load(std::memory_order_acquire) || !_fixedBuffers) return false;
+        try {
+            GraphicsFrameBuilder builder = frameBuilder(_fixedBuffers, bufferIndex, 0U);
+            std::optional<PylonImageRejection> rejection;
+            if (_adapter.addDirectImageToBuilder(result, builder, facts, sequence, &rejection, &_cancelled)) {
+                auto built = builder.publish();
+                if (built) {
+                    (void)deliver(built, 0U);
+                    // deliver() guarantees reuse(bufferIndex) fires exactly once for every valid fixed frame.
+                    return true;
+                }
+                deliver(built, 0U);
+                return false;
+            }
+            // Layout changed or did not match direct fixed layout: fall back to one copy and re-queue buffer.
+            Pylon::CPylonImage image;
+            image.AttachGrabResultBuffer(result);
+            onGrab2D(image, sequence, facts);
+            return false;
+        } catch (const std::exception& exception) {
+            if (_cancelled.load(std::memory_order_acquire)) return false;
+            frameFailed(std::string("Camera frame delivery failed: ") + exception.what());
+            return false;
+        } catch (...) {
+            if (_cancelled.load(std::memory_order_acquire)) return false;
+            frameFailed("Camera frame delivery failed with an unknown exception.");
+            return false;
+        }
     }
 
     void onGrab2D(const Pylon::CPylonImage& image, const std::size_t sequence, const CameraCaptureFacts& facts)
@@ -481,6 +537,7 @@ private:
     Camera::CallbackId _nodeCallbackId = 0;
     Camera::CallbackId _removedCallbackId = 0;
     PylonGraphicsFrameAdapter _adapter;
+    FrameBuffers _fixedBuffers;
     std::atomic<bool> _closed{false};
     std::atomic<bool> _stopping{false};
     std::atomic<bool> _cancelled{false};

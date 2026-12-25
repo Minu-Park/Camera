@@ -571,6 +571,10 @@ bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
         case Pylon::PixelType_BayerRG8: format = GraphicsImagePixelFormat::BayerRG8; break;
         case Pylon::PixelType_BayerGB8: format = GraphicsImagePixelFormat::BayerGB8; break;
         case Pylon::PixelType_BayerBG8: format = GraphicsImagePixelFormat::BayerBG8; break;
+        case Pylon::PixelType_BayerGR16: format = GraphicsImagePixelFormat::BayerGR16; break;
+        case Pylon::PixelType_BayerRG16: format = GraphicsImagePixelFormat::BayerRG16; break;
+        case Pylon::PixelType_BayerGB16: format = GraphicsImagePixelFormat::BayerGB16; break;
+        case Pylon::PixelType_BayerBG16: format = GraphicsImagePixelFormat::BayerBG16; break;
         case Pylon::PixelType_BayerGR10: format = GraphicsImagePixelFormat::BayerGR10; wordAlignedBayer = true; break;
         case Pylon::PixelType_BayerRG10: format = GraphicsImagePixelFormat::BayerRG10; wordAlignedBayer = true; break;
         case Pylon::PixelType_BayerGB10: format = GraphicsImagePixelFormat::BayerGB10; wordAlignedBayer = true; break;
@@ -629,6 +633,121 @@ bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
     }
     CameraAdapterDetail::copyPackedRows(destination, static_cast<std::size_t>(image->stride),
         imageHeight, part.data, part.bytes, inputStride);
+    return !isCancelled(cancelled);
+}
+
+bool PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(const Pylon::EPixelType pixelType) noexcept
+{
+    switch (pixelType)
+    {
+    case Pylon::PixelType_Mono8:
+    case Pylon::PixelType_Mono8signed:
+    case Pylon::PixelType_Mono10:
+    case Pylon::PixelType_Mono12:
+    case Pylon::PixelType_Mono16:
+    case Pylon::PixelType_RGB8packed:
+    case Pylon::PixelType_BGR8packed:
+    case Pylon::PixelType_RGBA8packed:
+    case Pylon::PixelType_BGRA8packed:
+    case Pylon::PixelType_BayerGR8:
+    case Pylon::PixelType_BayerRG8:
+    case Pylon::PixelType_BayerGB8:
+    case Pylon::PixelType_BayerBG8:
+    case Pylon::PixelType_BayerGR16:
+    case Pylon::PixelType_BayerRG16:
+    case Pylon::PixelType_BayerGB16:
+    case Pylon::PixelType_BayerBG16:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool PylonGraphicsFrameAdapter::addDirectImageToBuilder(
+    const Pylon::CGrabResultPtr& result,
+    GraphicsFrameBuilder& builder,
+    const CameraCaptureFacts& capture,
+    const std::uint64_t frameSequence,
+    std::optional<PylonImageRejection>* rejection,
+    const std::atomic<bool>* cancelled) const
+{
+    if (!result.IsValid() || !result->GrabSucceeded() || isCancelled(cancelled)) return false;
+    const auto payloadType = result->GetPayloadType();
+    if (payloadType != Pylon::PayloadType_Image && payloadType != Pylon::PayloadType_ChunkData) return false;
+    const auto pixelType = result->GetPixelType();
+    if (!supportsDirectFixedBuffer(pixelType)) return false;
+
+    const void* const buffer = result->GetBuffer();
+    const std::uint32_t width = result->GetWidth();
+    const std::uint32_t height = result->GetHeight();
+    const std::size_t imageBytes = result->GetImageSize();
+    if (!buffer || width == 0U || height == 0U || imageBytes == 0U
+        || width > kIntMax || height > kIntMax)
+    {
+        return false;
+    }
+
+    GraphicsImagePixelFormat format = graphicsPixelFormat(pixelType);
+    bool wordAlignedLsb = false;
+    std::uint8_t sampleBits = 0U;
+    if (format == GraphicsImagePixelFormat::Unknown)
+    {
+        switch (pixelType)
+        {
+        case Pylon::PixelType_Mono10: format = GraphicsImagePixelFormat::Mono16; wordAlignedLsb = true; sampleBits = 10U; break;
+        case Pylon::PixelType_Mono12: format = GraphicsImagePixelFormat::Mono16; wordAlignedLsb = true; sampleBits = 12U; break;
+        case Pylon::PixelType_BayerGR8: format = GraphicsImagePixelFormat::BayerGR8; break;
+        case Pylon::PixelType_BayerRG8: format = GraphicsImagePixelFormat::BayerRG8; break;
+        case Pylon::PixelType_BayerGB8: format = GraphicsImagePixelFormat::BayerGB8; break;
+        case Pylon::PixelType_BayerBG8: format = GraphicsImagePixelFormat::BayerBG8; break;
+        case Pylon::PixelType_BayerGR16: format = GraphicsImagePixelFormat::BayerGR16; break;
+        case Pylon::PixelType_BayerRG16: format = GraphicsImagePixelFormat::BayerRG16; break;
+        case Pylon::PixelType_BayerGB16: format = GraphicsImagePixelFormat::BayerGB16; break;
+        case Pylon::PixelType_BayerBG16: format = GraphicsImagePixelFormat::BayerBG16; break;
+        default: return false;
+        }
+    }
+    else if (pixelType == Pylon::PixelType_Mono16)
+    {
+        sampleBits = 16U;
+    }
+
+    const std::size_t rowBytes = GraphicsImageValidation::minimumRowBytes(format, static_cast<int>(width));
+    if (rowBytes == 0U || rowBytes > kIntMax) return false;
+
+    std::size_t stride = rowBytes;
+    if (!result->GetStride(stride))
+    {
+        const std::size_t padX = result->GetPaddingX();
+        if (padX > kSizeMax - rowBytes) return false;
+        stride = rowBytes + padX;
+    }
+    if (stride < rowBytes || stride > kIntMax) return false;
+    if (static_cast<std::size_t>(height) > kSizeMax / stride) return false;
+    const std::size_t extentBytes = stride * static_cast<std::size_t>(height);
+    if (extentBytes > result->GetBufferSize()) return false;
+
+    applyFrameId(builder, capture);
+    // GraphicsFrameBuilder places this in-place (zero copy) and clears any short-payload tail or row padding.
+    GraphicsImageSource source{
+        buffer, static_cast<int>(width), static_cast<int>(height), format,
+        static_cast<int>(stride), (std::min)(imageBytes, extentBytes),
+        GraphicsImageConversion::Copy, sampleBits};
+    auto image = builder.addImage("image", source, "Image");
+    if (wordAlignedLsb)
+    {
+        image->bitsPerPixel = 16;
+        image->bitAlignment = GraphicsImageBitAlignment::LeastSignificant;
+    }
+    else
+    {
+        image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(format);
+    }
+    if (sampleBits != 0U) image->declaredMonoSourceBits = sampleBits;
+    image->sourceFormat = static_cast<int>(pixelType);
+    image->frameSequence = frameSequence;
+    CameraAdapterDetail::applyCapture(image.capture(), capture);
+    (void)rejection;
     return !isCancelled(cancelled);
 }
 

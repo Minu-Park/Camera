@@ -9,8 +9,12 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
+#include <new>
+#include <optional>
 #include <string>
 #include <thread>
 #include <vector>
@@ -108,6 +112,107 @@ int main()
     refuseStop.store(false);
     captureLive(camera);
     camera.stop();
+
+    // Fixed-buffer zero-copy path on real pylon emulator: verifies fixed addresses, retention without
+    // overwrite while grabbing, clean releaseAll after stop(), and re-registration after ROI change.
+    {
+        std::mutex fixedMutex;
+        std::vector<std::byte*> ownedStorage;
+        std::vector<void*> fixedAddresses;
+        std::function<void(std::size_t)> releaseFn;
+        std::atomic<int> directDeliveries{0};
+        std::atomic<int> releaseAllCalls{0};
+        std::optional<std::size_t> heldIndex;
+        std::vector<std::uint8_t> heldSnapshot;
+        std::size_t acquiredPayloadBytes = 0;
+
+        CameraFixedBufferHooks hooks;
+        hooks.supportsPixelType = [](const Pylon::EPixelType type) {
+            return type == Pylon::PixelType_Mono8 || type == Pylon::PixelType_Mono16;
+        };
+        hooks.acquire = [&](const std::size_t payloadBytes, const std::size_t minimumBuffers,
+                            std::function<void(std::size_t)> releaseBuffer) -> std::vector<void*> {
+            std::lock_guard<std::mutex> lock(fixedMutex);
+            acquiredPayloadBytes = payloadBytes;
+            releaseFn = std::move(releaseBuffer);
+            const std::size_t total = minimumBuffers + 4U;
+            ownedStorage.clear();
+            fixedAddresses.clear();
+            for (std::size_t i = 0; i < total; ++i) {
+                auto* mem = static_cast<std::byte*>(::operator new(payloadBytes, std::align_val_t{4096U}));
+                ownedStorage.push_back(mem);
+                fixedAddresses.push_back(mem);
+            }
+            return fixedAddresses;
+        };
+        hooks.deliver = [&](const Pylon::CGrabResultPtr& result, const std::size_t index,
+                            std::size_t, const CameraCaptureFacts&) -> bool {
+            assert(index < fixedAddresses.size());
+            assert(result->GetBuffer() == fixedAddresses[index]);
+            const int n = directDeliveries.fetch_add(1, std::memory_order_acq_rel) + 1;
+            std::function<void(std::size_t)> rel;
+            {
+                std::lock_guard<std::mutex> lock(fixedMutex);
+                rel = releaseFn;
+                if (n == 1) {
+                    heldIndex = index;
+                    const auto* bytes = static_cast<const std::uint8_t*>(result->GetBuffer());
+                    heldSnapshot.assign(bytes, bytes + std::min<std::size_t>(result->GetImageSize(), 1024U));
+                    return true; // Hold slot `heldIndex` across subsequent frames!
+                }
+                assert(!heldIndex || index != *heldIndex); // Held buffer must NEVER be handed out again!
+            }
+            if (rel) rel(index);
+            return true;
+        };
+        hooks.releaseAll = [&] {
+            std::lock_guard<std::mutex> lock(fixedMutex);
+            releaseAllCalls.fetch_add(1, std::memory_order_relaxed);
+            for (auto* mem : ownedStorage) ::operator delete(mem, std::align_val_t{4096U});
+            ownedStorage.clear();
+            fixedAddresses.clear();
+            releaseFn = {};
+        };
+
+        camera.setFixedBufferHooks(hooks);
+        captureLive(camera);
+        const auto wait10 = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (directDeliveries.load(std::memory_order_acquire) < 12) {
+            assert(std::chrono::steady_clock::now() < wait10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        // Verify held buffer was never overwritten while 11+ more frames arrived!
+        {
+            std::lock_guard<std::mutex> lock(fixedMutex);
+            assert(heldIndex.has_value());
+            const auto* bytes = static_cast<const std::uint8_t*>(fixedAddresses[*heldIndex]);
+            assert(std::memcmp(bytes, heldSnapshot.data(), heldSnapshot.size()) == 0);
+        }
+        camera.stop();
+        assert(releaseAllCalls.load() == 1);
+
+        // Second capture after ROI change registers fresh buffers of the new payload size.
+        const std::size_t firstPayload = acquiredPayloadBytes;
+        camera.accessFeatures([](GenApi::INodeMap& map, std::uint64_t) {
+            GenApi::CIntegerPtr width(map.GetNode("Width"));
+            if (width.IsValid() && GenApi::IsWritable(width)) {
+                const auto half = std::max(width->GetMin(), (width->GetValue() / 2 / width->GetInc()) * width->GetInc());
+                if (half != width->GetValue()) width->SetValue(half);
+            }
+        });
+        directDeliveries.store(0);
+        heldIndex.reset();
+        captureLive(camera);
+        const auto waitSecond = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (directDeliveries.load(std::memory_order_acquire) < 3) {
+            assert(std::chrono::steady_clock::now() < waitSecond);
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        camera.stop();
+        assert(releaseAllCalls.load() == 2);
+        assert(acquiredPayloadBytes != 0U && acquiredPayloadBytes <= firstPayload);
+        camera.setFixedBufferHooks({});
+    }
 
     GenApi::Deregister(callback);
     camera.close();

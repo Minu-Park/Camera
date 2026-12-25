@@ -101,6 +101,32 @@ struct CameraAcquisitionCapabilities {
     bool singleAvailable = false;
     std::string singleReason;
 };
+/**
+ * @brief Optional external fixed-buffer hooks for 2D captures (zero copy into host memory).
+ *
+ * Keeps Camera independent of any specific host SDK. When installed, Camera asks acquire() before
+ * StartGrabbing() for eligible 2D pixel formats; returning empty falls back to pylon's own buffers.
+ */
+struct CameraFixedBufferHooks {
+    /** Returns true when @p pixelType can be delivered directly without pixel conversion. */
+    std::function<bool(Pylon::EPixelType pixelType)> supportsPixelType;
+    /**
+     * Requests fixed buffers of @p payloadBytes each with at least @p minimumBuffers for pylon.
+     * @p releaseBuffer(i) must be called when downstream readers finish with buffer i.
+     * Returns the fixed buffer addresses, or empty to fall back to pylon-managed buffers.
+     */
+    std::function<std::vector<void*>(std::size_t payloadBytes, std::size_t minimumBuffers,
+                                     std::function<void(std::size_t)> releaseBuffer)> acquire;
+    /**
+     * Delivers one successful 2D grab result residing in fixed buffer @p bufferIndex.
+     * Must return true if @p releaseBuffer(bufferIndex) will be called by the consumer; returning
+     * false causes Camera to release the grab result immediately (re-queueing bufferIndex in pylon).
+     */
+    std::function<bool(const Pylon::CGrabResultPtr& result, std::size_t bufferIndex,
+                       std::size_t sequence, const CameraCaptureFacts& facts)> deliver;
+    /** Called after StopGrabbing() and all fixed buffers have been revoked from pylon. */
+    std::function<void()> releaseAll;
+};
 /** @brief Copies a transport-owned target identity independently of feature widgets. */
 struct CameraDeviceDescriptor { std::string id; std::string displayName; std::string serial; };
 class Camera : public Pylon::CConfigurationEventHandler,
@@ -206,6 +232,9 @@ public:
      */
     void clearGrab3DCallbacks();
 
+    /** @brief Installs or clears optional fixed-buffer hooks for eligible 2D captures. */
+    void setFixedBufferHooks(CameraFixedBufferHooks hooks);
+
     /**
      * @brief Writes AcquisitionMode for the requested action and starts its native acquisition.
      * @param action Single writes `SingleFrame` and targets one frame; Live writes `Continuous`.
@@ -298,6 +327,9 @@ private:
     std::mutex _grab3DCallbackMutex;
     std::unordered_map<size_t, Grab3DCallback> _grab3DCallbacks;
     std::atomic<size_t> _nextGrab3DCallbackId{1};
+
+    mutable std::mutex _fixedBufferHooksMutex;
+    CameraFixedBufferHooks _fixedBufferHooks;
 
     std::mutex _nodeCallbackMutex;
     std::unordered_map<size_t, NodeCallback> _nodeCallbacks;
