@@ -511,12 +511,29 @@ void fillRgb(const CameraStereoPartView& part, const std::size_t stride, const i
         }
 }
 
-/** Adds one planned image part; samples are filled by the caller after every part was added. */
+[[nodiscard]] bool canPlaceStereoImageDirect(const StereoImagePlan& plan, const CameraStereoPartView& part) noexcept
+{
+    return !plan.degenerate && part.data != nullptr && part.bytes != 0U
+        && plan.stride >= plan.rowBytes && plan.stride <= kIntMax
+        && static_cast<std::size_t>(plan.height) <= kSizeMax / plan.stride;
+}
+
+/** Adds one planned image part; in-place sources stay zero-copy inside a fixed buffer. */
 [[nodiscard]] GraphicsFrameBuilder::Image addStereoImage(
     GraphicsFrameBuilder& builder, const StereoImagePlan& plan, const CameraStereoPartView& part,
     const char* id, const char* label, const CameraCaptureFacts& capture, const std::uint64_t frameSequence)
 {
-    auto image = builder.addImage(id, plan.width, plan.height, plan.format, label, "primary");
+    auto image = [&]() {
+        if (canPlaceStereoImageDirect(plan, part)) {
+            const std::size_t extent = plan.stride * static_cast<std::size_t>(plan.height);
+            GraphicsImageSource source{
+                part.data, plan.width, plan.height, plan.format,
+                static_cast<int>(plan.stride), (std::min)(part.bytes, extent),
+                GraphicsImageConversion::Copy, 0U};
+            return builder.addImage(id, source, label, "primary");
+        }
+        return builder.addImage(id, plan.width, plan.height, plan.format, label, "primary");
+    }();
     image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(plan.format);
     image->sourceFormat = static_cast<int>(part.pixelType);
     image->frameSequence = frameSequence;
@@ -524,13 +541,15 @@ void fillRgb(const CameraStereoPartView& part, const std::size_t stride, const i
     return image;
 }
 
-void fillStereoImage(GraphicsFrameBuilder::Image& image, const StereoImagePlan& plan,
+bool fillStereoImage(GraphicsFrameBuilder::Image& image, const StereoImagePlan& plan,
                      const CameraStereoPartView& part)
 {
+    if (canPlaceStereoImageDirect(plan, part)) return true;
     std::uint8_t* const destination = image.data();
-    if (!destination) return;
+    if (!destination) return false;
     CameraAdapterDetail::copyPackedRows(destination, plan.rowBytes,
         static_cast<std::size_t>(plan.height), part.data, part.bytes, plan.stride);
+    return true;
 }
 
 } // namespace
@@ -903,14 +922,8 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     }
     if (isCancelled(cancelled)) return false;
     bool storageFailed = false;
-    if (imageHandle) {
-        fillStereoImage(*imageHandle, plan.image, parts.intensity);
-        if (!imageHandle->data()) storageFailed = true;
-    }
-    if (rawHandle) {
-        fillStereoImage(*rawHandle, range.raw, part);
-        if (!rawHandle->data()) storageFailed = true;
-    }
+    if (imageHandle && !fillStereoImage(*imageHandle, plan.image, parts.intensity)) storageFailed = true;
+    if (rawHandle && !fillStereoImage(*rawHandle, range.raw, part)) storageFailed = true;
     if (range.kind == StereoRangeKind::Raw) return rawHandle.has_value() && !storageFailed && !isCancelled(cancelled);
     if (range.kind == StereoRangeKind::None) return imageHandle.has_value() && !storageFailed && !isCancelled(cancelled);
     if (storageFailed) return false;

@@ -385,9 +385,26 @@ bool buildBlazeToBuilder(
     if (rawRangeImage) addBytes(rawRangeLayout);
     if (hasRange) requestedBytes += count * rangeBytesPerSample;
 
+    const auto canPlaceScalarDirect = [](const BlazeScalarSource& scalar, const BlazeImagePlan& plan) noexcept {
+        constexpr std::size_t kMaxInt = static_cast<std::size_t>((std::numeric_limits<int>::max)());
+        return plan.present && scalar.data != nullptr && scalar.readableBytes != 0U
+            && scalar.stride >= plan.rowBytes && scalar.stride <= kMaxInt
+            && static_cast<std::size_t>(plan.height)
+                   <= (std::numeric_limits<std::size_t>::max)() / scalar.stride;
+    };
     auto addScalarImage = [&](const BlazeScalarSource& scalar, const BlazeImagePlan& plan,
                               const char* id, const char* label) {
-        auto image = builder.addImage(id, plan.width, plan.height, plan.format, label, "primary");
+        auto image = [&]() {
+            if (canPlaceScalarDirect(scalar, plan)) {
+                const std::size_t extent = scalar.stride * static_cast<std::size_t>(plan.height);
+                GraphicsImageSource imgSource{
+                    scalar.data, plan.width, plan.height, plan.format,
+                    static_cast<int>(scalar.stride), (std::min)(scalar.readableBytes, extent),
+                    GraphicsImageConversion::Copy, 0U};
+                return builder.addImage(id, imgSource, label, "primary");
+            }
+            return builder.addImage(id, plan.width, plan.height, plan.format, label, "primary");
+        }();
         image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(plan.format);
         image->sourceFormat = static_cast<int>(scalar.pixelType);
         image->frameSequence = frameSequence;
@@ -413,10 +430,12 @@ bool buildBlazeToBuilder(
     const auto fillScalarImage = [&](const BlazeScalarSource& scalar, const BlazeImagePlan& plan,
                                      std::optional<GraphicsFrameBuilder::Image>& handle) {
         if (!handle) return;
-        std::uint8_t* const destination = handle->data();
-        if (!destination) { recordStorage(); return; }
-        CameraAdapterDetail::copyPackedRows(destination, plan.rowBytes,
-            static_cast<std::size_t>(plan.height), scalar.data, scalar.readableBytes, scalar.stride);
+        if (!canPlaceScalarDirect(scalar, plan)) {
+            std::uint8_t* const destination = handle->data();
+            if (!destination) { recordStorage(); return; }
+            CameraAdapterDetail::copyPackedRows(destination, plan.rowBytes,
+                static_cast<std::size_t>(plan.height), scalar.data, scalar.readableBytes, scalar.stride);
+        }
         if (hasRange && plan.width == source.width && plan.height == source.height) {
             auto& descriptor = handle->descriptor();
             descriptor.registration = GraphicsImageRegistration::RegisteredToRange;

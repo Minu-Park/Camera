@@ -313,13 +313,9 @@ private:
                 onGrab3D(container, sequence, facts);
             });
         CameraFixedBufferHooks fixedHooks;
-        fixedHooks.supportsPixelType = [](const Pylon::EPixelType type) {
-            return PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(type);
-        };
         fixedHooks.acquire = [this](const std::size_t payloadBytes, const std::size_t minimumBuffers,
                                     std::function<void(std::size_t)> releaseBuffer) -> std::vector<void*> {
             _fixedBuffers = frameBuffers(payloadBytes, minimumBuffers, std::move(releaseBuffer), 0U);
-            if (!_fixedBuffers) return {};
             std::vector<void*> addresses;
             addresses.reserve(_fixedBuffers.size());
             for (std::size_t i = 0; i < _fixedBuffers.size(); ++i) addresses.push_back(_fixedBuffers.data(i));
@@ -428,21 +424,63 @@ private:
         if (_cancelled.load(std::memory_order_acquire) || !_fixedBuffers) return false;
         try {
             GraphicsFrameBuilder builder = frameBuilder(_fixedBuffers, bufferIndex, 0U);
-            std::optional<PylonImageRejection> rejection;
-            if (_adapter.addDirectImageToBuilder(result, builder, facts, sequence, &rejection, &_cancelled)) {
-                auto built = builder.publish();
-                if (built) {
-                    (void)deliver(built, 0U);
-                    // deliver() guarantees reuse(bufferIndex) fires exactly once for every valid fixed frame.
-                    return true;
+            const PylonScene3DProfile profile = _camera ? _camera->scene3DProfile() : PylonScene3DProfile{};
+            const bool isMultiPart = profile.family != PylonScene3DProfile::DeviceFamily::Image2D;
+            bool added = false;
+            if (isMultiPart) {
+                const auto container = result->GetDataContainer();
+                std::optional<PylonImageRejection> imageRejection;
+                std::optional<PylonRangeRejection> rangeRejection;
+                PylonFrameAnomalies anomalies;
+                added = _adapter.convertGraphicsFrameToBuilder(
+                    container, profile, builder, facts, sequence,
+                    &imageRejection, &rangeRejection, &_cancelled, &anomalies);
+                if (imageRejection) logImageRejection(*imageRejection);
+                if (anomalies.count > 0) {
+                    for (std::size_t i = 0; i < anomalies.count; ++i) logRangeRejection(anomalies.entries[i]);
+                    for (std::size_t reason = 0; reason < anomalies.overflowByReason.size(); ++reason) {
+                        if (anomalies.overflowByReason[reason] == 0) continue;
+                        PylonRangeRejection evidence;
+                        evidence.reason = static_cast<PylonRangeRejection::Reason>(reason);
+                        logRangeRejection(evidence);
+                    }
+                } else if (rangeRejection) {
+                    logRangeRejection(*rangeRejection);
                 }
-                deliver(built, 0U);
-                return false;
+                if (!added) {
+                    const PylonRangeRejection* evidence =
+                        anomalies.count > 0 ? &anomalies.entries[0]
+                        : rangeRejection ? &*rangeRejection : nullptr;
+                    reportLost(builder, evidence ? rangeReasonText(evidence->reason)
+                                                 : "no range or image was produced");
+                    return false;
+                }
+            } else {
+                std::optional<PylonImageRejection> rejection;
+                added = _adapter.addDirectImageToBuilder(
+                    result, builder, facts, sequence, &rejection, &_cancelled);
+                if (!added) {
+                    // Converted, packed, or non-direct 2D layout: build on the same fixed-buffer
+                    // builder so GraphicsEngine places it in ordinary frame memory with one copy
+                    // and deliver() still returns bufferIndex through reuse().
+                    Pylon::CPylonImage image;
+                    image.AttachGrabResultBuffer(result);
+                    added = _adapter.convertGraphicsImageToBuilder(
+                        image, builder, facts, sequence, &rejection, &_cancelled);
+                    if (rejection) logImageRejection(*rejection);
+                    if (!added) {
+                        reportLost(builder, rejection ? imageReasonText(rejection->reason) : "no image was produced");
+                        return false;
+                    }
+                }
             }
-            // Layout changed or did not match direct fixed layout: fall back to one copy and re-queue buffer.
-            Pylon::CPylonImage image;
-            image.AttachGrabResultBuffer(result);
-            onGrab2D(image, sequence, facts);
+            auto built = builder.publish();
+            if (built) {
+                (void)deliver(built, 0U);
+                // deliver() guarantees reuse(bufferIndex) fires exactly once for every valid fixed frame.
+                return true;
+            }
+            (void)deliver(built, 0U);
             return false;
         } catch (const std::exception& exception) {
             if (_cancelled.load(std::memory_order_acquire)) return false;

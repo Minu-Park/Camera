@@ -780,29 +780,19 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
         const std::size_t minimumBuffers = triggerMode ? 30U : 6U;
         const Pylon::EGrabStrategy strategy = triggerMode ? GrabStrategy_OneByOne : GrabStrategy_LatestImageOnly;
 
-        if (_streamKind.load(std::memory_order_acquire) == StreamKind::Image2D
-            && fixedHooks.acquire && fixedHooks.deliver && fixedHooks.supportsPixelType) {
-            Pylon::EPixelType currentPixelType = Pylon::PixelType_Undefined;
+        if (fixedHooks.acquire && fixedHooks.deliver) {
             std::size_t payloadBytes = 0U;
-            bool eligible = false;
             try {
                 accessFeatures([&](GenApi::INodeMap& nodeMap, std::uint64_t) {
-                    auto* fmtNode = nodeMap.GetNode("PixelFormat");
                     auto* payloadNode = nodeMap.GetNode("PayloadSize");
-                    if (!fmtNode || !GenApi::IsReadable(fmtNode)
-                        || !payloadNode || !GenApi::IsReadable(payloadNode)) return;
-                    const std::string symbolic = GenApi::CEnumerationPtr(fmtNode)->ToString().c_str();
-                    currentPixelType = Pylon::CPixelTypeMapper::GetPylonPixelTypeByName(symbolic.c_str());
+                    if (!payloadNode || !GenApi::IsReadable(payloadNode)) return;
                     const std::int64_t rawPayload = GenApi::CIntegerPtr(payloadNode)->GetValue();
-                    if (rawPayload > 0 && fixedHooks.supportsPixelType(currentPixelType)) {
-                        payloadBytes = static_cast<std::size_t>(rawPayload);
-                        eligible = true;
-                    }
+                    if (rawPayload > 0) payloadBytes = static_cast<std::size_t>(rawPayload);
                 });
             } catch (...) {
-                eligible = false;
+                payloadBytes = 0U;
             }
-            if (eligible && payloadBytes > 0U) {
+            if (payloadBytes > 0U) {
                 auto factory = std::make_shared<FixedBufferFactory>();
                 std::weak_ptr<FixedBufferFactory> weakFactory(factory);
                 auto addresses = fixedHooks.acquire(payloadBytes, minimumBuffers,
@@ -861,18 +851,7 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                             captureFacts.camera = _identity;
                             captureFacts.ticksPerSecond = _ticksPerSecond.load(std::memory_order_acquire);
                             const auto callbackStarted = std::chrono::steady_clock::now();
-                            if(_streamKind.load(std::memory_order_acquire) == StreamKind::MultiPart3D){
-                                try{
-                                    auto container = grabResult->GetDataContainer();
-                                    dispatchCallbacks(_grab3DCallbackMutex, _grab3DCallbacks, container, seq, captureFacts);
-                                }catch(const GenericException &e){
-                                    CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.GetDescription(), true);
-                                }catch(const std::exception &e){
-                                    CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.what(), true);
-                                }catch(...){
-                                    CameraSystem::syslog("GetDataContainer failed with an unknown exception.", true);
-                                }
-                            }else if(fixedFactory && fixedHooks.deliver){
+                            if(fixedFactory && fixedHooks.deliver){
                                 const auto index = static_cast<std::size_t>(grabResult->GetBufferContext());
                                 const bool matchesFixed = index < fixedFactory->size()
                                     && fixedFactory->addressOf(index) == grabResult->GetBuffer();
@@ -888,10 +867,32 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                                     // Drop local loop handle before next RetrieveResult; factory holds it until reuse.
                                     grabResult.Release();
                                     if (!handedOff) fixedFactory->releaseBuffer(index);
+                                } else if(_streamKind.load(std::memory_order_acquire) == StreamKind::MultiPart3D){
+                                    try{
+                                        auto container = grabResult->GetDataContainer();
+                                        dispatchCallbacks(_grab3DCallbackMutex, _grab3DCallbacks, container, seq, captureFacts);
+                                    }catch(const GenericException &e){
+                                        CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.GetDescription(), true);
+                                    }catch(const std::exception &e){
+                                        CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.what(), true);
+                                    }catch(...){
+                                        CameraSystem::syslog("GetDataContainer failed with an unknown exception.", true);
+                                    }
                                 } else {
                                     CPylonImage image;
                                     image.AttachGrabResultBuffer(grabResult);
                                     dispatchCallbacks(_grabCallbackMutex, _grabCallbacks, image, seq, captureFacts);
+                                }
+                            }else if(_streamKind.load(std::memory_order_acquire) == StreamKind::MultiPart3D){
+                                try{
+                                    auto container = grabResult->GetDataContainer();
+                                    dispatchCallbacks(_grab3DCallbackMutex, _grab3DCallbacks, container, seq, captureFacts);
+                                }catch(const GenericException &e){
+                                    CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.GetDescription(), true);
+                                }catch(const std::exception &e){
+                                    CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.what(), true);
+                                }catch(...){
+                                    CameraSystem::syslog("GetDataContainer failed with an unknown exception.", true);
                                 }
                             }else{
                                 CPylonImage image;

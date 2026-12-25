@@ -127,9 +127,6 @@ int main()
         std::size_t acquiredPayloadBytes = 0;
 
         CameraFixedBufferHooks hooks;
-        hooks.supportsPixelType = [](const Pylon::EPixelType type) {
-            return type == Pylon::PixelType_Mono8 || type == Pylon::PixelType_Mono16;
-        };
         hooks.acquire = [&](const std::size_t payloadBytes, const std::size_t minimumBuffers,
                             std::function<void(std::size_t)> releaseBuffer) -> std::vector<void*> {
             std::lock_guard<std::mutex> lock(fixedMutex);

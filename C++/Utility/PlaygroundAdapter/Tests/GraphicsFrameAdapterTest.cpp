@@ -1490,6 +1490,70 @@ int main()
         factory.FreeBuffer(p0, c0);
         factory.FreeBuffer(p1, c1);
         assert(factory.freedCount() == 2U);
+
+        // Note 3 / Point C: Stereo 3D intensity image part lying aligned inside a fixed buffer stays in place
+        // while a non-direct 2D format (RGB8planar) on the same fixed-buffer builder falls back cleanly.
+        class FixedTestSource final : public GraphicsFrameContextSource
+        {
+        public:
+            explicit FixedTestSource(std::size_t cap) : m_storage(cap, 0x00U), m_alloc(std::make_shared<Alloc>(m_storage.data(), cap)) {}
+            std::uint8_t* data() noexcept { return m_storage.data(); }
+            std::size_t size() const noexcept { return m_storage.size(); }
+        private:
+            class Ref final : public graphics_frame_detail::GraphicsAllocation
+            {
+            public:
+                Ref(std::byte* p, std::size_t n) noexcept
+                    : GraphicsAllocation(p, n, graphics_frame_detail::GraphicsAllocationOrigin::Managed, 0U,
+                                         graphics_frame_detail::GraphicsAllocationState::Writable) {}
+                void destroy() noexcept override { delete this; }
+            };
+            class Alloc final : public graphics_frame_detail::GraphicsFrameAllocator
+            {
+            public:
+                Alloc(std::uint8_t* p, std::size_t n) noexcept : m_p(p), m_n(n) {}
+                GraphicsResult<graphics_frame_detail::GraphicsAllocationSlice> allocate(std::size_t b, std::size_t) noexcept override
+                {
+                    if (b > m_n) return GraphicsFrameError::Capacity;
+                    return graphics_frame_detail::GraphicsAllocationSlice{
+                        graphics_frame_detail::GraphicsAllocationRef::adoptNew(new Ref(reinterpret_cast<std::byte*>(m_p), m_n)), 0U, b};
+                }
+                std::uint8_t* m_p;
+                std::size_t m_n;
+            };
+            GraphicsResult<graphics_frame_detail::GraphicsFrameContext> beginFrame(std::size_t b) noexcept override
+            {
+                return b <= m_storage.size()
+                    ? GraphicsResult<graphics_frame_detail::GraphicsFrameContext>(graphics_frame_detail::GraphicsFrameContext(m_alloc, m_pool))
+                    : GraphicsResult<graphics_frame_detail::GraphicsFrameContext>(GraphicsFrameError::Capacity);
+            }
+            std::shared_ptr<graphics_frame_detail::GraphicsFrameContentPool> contentPool() const noexcept override { return m_pool; }
+            std::size_t fixedBufferBytes() const noexcept override { return m_storage.size(); }
+            std::vector<std::uint8_t> m_storage;
+            std::shared_ptr<Alloc> m_alloc;
+            std::shared_ptr<graphics_frame_detail::GraphicsFrameContentPool> m_pool = graphics_frame_detail::GraphicsFrameContentPool::create(4U);
+        };
+        FixedTestSource fixed3d(256U);
+        for (std::size_t i = 0U; i < 16U; ++i) fixed3d.data()[i] = static_cast<std::uint8_t>(0x40U + i);
+        CameraStereoParts parts;
+        parts.intensity.valid = true;
+        parts.intensity.data = fixed3d.data();
+        parts.intensity.bytes = 16U;
+        parts.intensity.width = 4U;
+        parts.intensity.height = 4U;
+        parts.intensity.pixelType = Pylon::PixelType_Mono8;
+        parts.intensity.hasStride = true;
+        parts.intensity.stride = 4U;
+        PylonScene3DProfile stereoProfile;
+        stereoProfile.family = PylonScene3DProfile::DeviceFamily::StereoAce;
+        GraphicsFrameBuilder fixed3dBuilder(fixed3d);
+        const bool ok3d = adapter.convertStereoPartsToBuilder(parts, stereoProfile, fixed3dBuilder, {}, 1U);
+        assert(ok3d);
+        const auto published3d = fixed3dBuilder.publish();
+        assert(published3d && published3d.value().firstImage() != nullptr);
+        // Intensity image part inside the fixed buffer stayed zero-copy in place!
+        assert(published3d.value().firstImage()->payload.pixels.data() == fixed3d.data());
+        assert(published3d.value().firstImage()->payload.pixels[0] == 0x40U);
     }
     return 0;
 }

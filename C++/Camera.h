@@ -104,12 +104,11 @@ struct CameraAcquisitionCapabilities {
 /**
  * @brief Optional external fixed-buffer hooks for 2D captures (zero copy into host memory).
  *
- * Keeps Camera independent of any specific host SDK. When installed, Camera asks acquire() before
- * StartGrabbing() for eligible 2D pixel formats; returning empty falls back to pylon's own buffers.
+ * Keeps Camera independent of any specific host SDK. When installed, Camera uses acquire() before
+ * StartGrabbing() for every 2D capture; if the pylon transport itself refuses SetBufferFactory,
+ * Camera falls back to pylon's own buffers.
  */
 struct CameraFixedBufferHooks {
-    /** Returns true when @p pixelType can be delivered directly without pixel conversion. */
-    std::function<bool(Pylon::EPixelType pixelType)> supportsPixelType;
     /**
      * Requests fixed buffers of @p payloadBytes each with at least @p minimumBuffers for pylon.
      * @p releaseBuffer(i) must be called when downstream readers finish with buffer i.
