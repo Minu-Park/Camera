@@ -153,7 +153,7 @@ struct NativeFormat
 {
     GraphicsImagePixelFormat format = GraphicsImagePixelFormat::Unknown;
     GraphicsImagePacking packing = GraphicsImagePacking::Packed;
-    std::uint8_t monoBits = 0U; ///< Significant bits of a Mono16 image; zero when they are not known.
+    std::uint8_t monoBits = 0U; ///< Significant bits of a monochrome image; zero when they are not known.
 };
 
 [[nodiscard]] NativeFormat nativeFormat(const Pylon::EPixelType pixelType) noexcept
@@ -182,8 +182,58 @@ struct NativeFormat
     case Pylon::PixelType_BayerRG12: return {Format::BayerRG12, Packing::LowBits};
     case Pylon::PixelType_BayerGB12: return {Format::BayerGB12, Packing::LowBits};
     case Pylon::PixelType_BayerBG12: return {Format::BayerBG12, Packing::LowBits};
+    // "p": samples without gaps, the lowest bit first.
+    case Pylon::PixelType_Mono10p: return {Format::Mono10, Packing::Packed, 10U};
+    case Pylon::PixelType_Mono12p: return {Format::Mono12, Packing::Packed, 12U};
+    case Pylon::PixelType_BayerGR10p: return {Format::BayerGR10};
+    case Pylon::PixelType_BayerRG10p: return {Format::BayerRG10};
+    case Pylon::PixelType_BayerGB10p: return {Format::BayerGB10};
+    case Pylon::PixelType_BayerBG10p: return {Format::BayerBG10};
+    case Pylon::PixelType_BayerGR12p: return {Format::BayerGR12};
+    case Pylon::PixelType_BayerRG12p: return {Format::BayerRG12};
+    case Pylon::PixelType_BayerGB12p: return {Format::BayerGB12};
+    case Pylon::PixelType_BayerBG12p: return {Format::BayerBG12};
+    // "Packed" of GigE Vision: two samples in three bytes.
+    case Pylon::PixelType_Mono10packed: return {Format::Mono10, Packing::PackedPairs, 10U};
+    case Pylon::PixelType_Mono12packed: return {Format::Mono12, Packing::PackedPairs, 12U};
+    case Pylon::PixelType_BayerGR12Packed: return {Format::BayerGR12, Packing::PackedPairs};
+    case Pylon::PixelType_BayerRG12Packed: return {Format::BayerRG12, Packing::PackedPairs};
+    case Pylon::PixelType_BayerGB12Packed: return {Format::BayerGB12, Packing::PackedPairs};
+    case Pylon::PixelType_BayerBG12Packed: return {Format::BayerBG12, Packing::PackedPairs};
     default: return {graphicsPixelFormat(pixelType)};
     }
+}
+
+/** Position of bit @p bit of sample @p index, counted from the lowest bit of the first byte. */
+[[nodiscard]] std::size_t sampleBit(const GraphicsImagePacking packing, const std::size_t bits,
+                                    const std::size_t index, const std::size_t bit) noexcept
+{
+    if (packing != GraphicsImagePacking::PackedPairs) return index * bits + bit;
+    // The outer bytes hold the high eight bits, the middle one the low bits of both samples.
+    const bool second = index % 2U != 0U;
+    const std::size_t lowBits = bits - 8U;
+    return index / 2U * 24U + (bit < lowBits ? (second ? 12U : 8U) + bit : (second ? 16U : 0U) + bit - lowBits);
+}
+
+/**
+ * Writes rows that start at a byte from an image whose rows follow each other without gaps, so that a row may
+ * start inside a byte. Cameras offer only widths whose rows fill their bytes; this keeps the values of any other.
+ */
+void copyContinuousRows(std::uint8_t* const destination, const std::size_t destinationStride,
+                        const std::size_t width, const std::size_t height, const NativeFormat& native,
+                        const void* const source, const std::size_t sourceBytes) noexcept
+{
+    const auto bits = static_cast<std::size_t>(GraphicsImageValidation::packedBitsPerPixel(native.format));
+    const auto* const input = static_cast<const std::uint8_t*>(source);
+    std::memset(destination, 0, destinationStride * height);
+    for (std::size_t y = 0; y < height; ++y)
+        for (std::size_t x = 0; x < width; ++x)
+            for (std::size_t bit = 0; bit < bits; ++bit) {
+                const auto from = sampleBit(native.packing, bits, y * width + x, bit);
+                if (from / 8U >= sourceBytes || !((input[from / 8U] >> (from % 8U)) & 1U)) continue;
+                const auto to = sampleBit(native.packing, bits, x, bit);
+                destination[y * destinationStride + to / 8U] |= static_cast<std::uint8_t>(1U << (to % 8U));
+            }
 }
 
 [[nodiscard]] bool pylonStride(const Pylon::CPylonImage& image, int& stride,
@@ -201,69 +251,6 @@ struct NativeFormat
     }
     stride = static_cast<int>(strideBytes);
     return true;
-}
-
-[[nodiscard]] bool shouldConvertToMono16(const Pylon::EPixelType pixelType)
-{
-    switch (pixelType)
-    {
-    case Pylon::PixelType_Mono10:
-    case Pylon::PixelType_Mono10packed:
-    case Pylon::PixelType_Mono10p:
-    case Pylon::PixelType_Mono12:
-    case Pylon::PixelType_Mono12packed:
-    case Pylon::PixelType_Mono12p:
-        return true;
-    default:
-        return false;
-    }
-}
-
-/** The monochrome type that packs its samples like a packed Bayer type, and the pattern of that type. */
-struct PackedBayer
-{
-    Pylon::EPixelType monoType = Pylon::PixelType_Undefined;
-    GraphicsImagePixelFormat format = GraphicsImagePixelFormat::Unknown;
-};
-
-[[nodiscard]] std::optional<PackedBayer> packedBayer(const Pylon::EPixelType pixelType) noexcept
-{
-    using Format = GraphicsImagePixelFormat;
-    switch (pixelType)
-    {
-    case Pylon::PixelType_BayerGR10p: return PackedBayer{Pylon::PixelType_Mono10p, Format::BayerGR10};
-    case Pylon::PixelType_BayerRG10p: return PackedBayer{Pylon::PixelType_Mono10p, Format::BayerRG10};
-    case Pylon::PixelType_BayerGB10p: return PackedBayer{Pylon::PixelType_Mono10p, Format::BayerGB10};
-    case Pylon::PixelType_BayerBG10p: return PackedBayer{Pylon::PixelType_Mono10p, Format::BayerBG10};
-    case Pylon::PixelType_BayerGR12p: return PackedBayer{Pylon::PixelType_Mono12p, Format::BayerGR12};
-    case Pylon::PixelType_BayerRG12p: return PackedBayer{Pylon::PixelType_Mono12p, Format::BayerRG12};
-    case Pylon::PixelType_BayerGB12p: return PackedBayer{Pylon::PixelType_Mono12p, Format::BayerGB12};
-    case Pylon::PixelType_BayerBG12p: return PackedBayer{Pylon::PixelType_Mono12p, Format::BayerBG12};
-    case Pylon::PixelType_BayerGR12Packed: return PackedBayer{Pylon::PixelType_Mono12packed, Format::BayerGR12};
-    case Pylon::PixelType_BayerRG12Packed: return PackedBayer{Pylon::PixelType_Mono12packed, Format::BayerRG12};
-    case Pylon::PixelType_BayerGB12Packed: return PackedBayer{Pylon::PixelType_Mono12packed, Format::BayerGB12};
-    case Pylon::PixelType_BayerBG12Packed: return PackedBayer{Pylon::PixelType_Mono12packed, Format::BayerBG12};
-    default: return std::nullopt;
-    }
-}
-
-[[nodiscard]] std::uint8_t monoSourceBits(const Pylon::EPixelType pixelType) noexcept
-{
-    switch (pixelType)
-    {
-    case Pylon::PixelType_Mono10:
-    case Pylon::PixelType_Mono10packed:
-    case Pylon::PixelType_Mono10p:
-        return 10U;
-    case Pylon::PixelType_Mono12:
-    case Pylon::PixelType_Mono12packed:
-    case Pylon::PixelType_Mono12p:
-        return 12U;
-    case Pylon::PixelType_Mono16:
-        return 16U;
-    default:
-        return 0U;
-    }
 }
 
 constexpr std::size_t kIntMax = static_cast<std::size_t>((std::numeric_limits<int>::max)());
@@ -641,9 +628,13 @@ bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
     if (!part.hasStride && part.padding <= kSizeMax - rowBytes)
         inputStride += part.padding;
     if (degenerate || inputStride == 0U) inputStride = rowBytes;
+    // pylon knows no stride for an image whose rows do not end at a byte.
+    const bool continuousRows = !degenerate && !part.hasStride && part.padding == 0U
+        && imageWidth * static_cast<std::size_t>(GraphicsImageValidation::storedBitsPerPixel(native.format, native.packing))
+            % 8U != 0U;
     if (!degenerate && inputStride < rowBytes)
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::InvalidStride);
-    else if (!degenerate && inputStride && imageHeight > part.bytes / inputStride)
+    else if (!degenerate && !continuousRows && inputStride && imageHeight > part.bytes / inputStride)
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::TruncatedBytes);
     if (isCancelled(cancelled)) return false;
     applyFrameId(builder, capture);
@@ -660,8 +651,12 @@ bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
             PylonImageRejection::Conversion::Copy, rowBytes, rowBytes, rowBytes * imageHeight);
         return false;
     }
-    CameraAdapterDetail::copyPackedRows(destination, static_cast<std::size_t>(image->stride),
-        imageHeight, part.data, part.bytes, inputStride);
+    if (continuousRows)
+        copyContinuousRows(destination, static_cast<std::size_t>(image->stride), imageWidth, imageHeight,
+                           native, part.data, part.bytes);
+    else
+        CameraAdapterDetail::copyPackedRows(destination, static_cast<std::size_t>(image->stride),
+            imageHeight, part.data, part.bytes, inputStride);
     return !isCancelled(cancelled);
 }
 
@@ -703,6 +698,10 @@ bool PylonGraphicsFrameAdapter::addDirectImageToBuilder(
     if (!result->GetStride(stride))
     {
         const std::size_t padX = result->GetPaddingX();
+        // Rows that start inside a byte have to be written again.
+        if (padX == 0U && width * static_cast<std::size_t>(
+                GraphicsImageValidation::storedBitsPerPixel(native.format, native.packing)) % 8U != 0U)
+            return false;
         if (padX > kSizeMax - rowBytes) return false;
         stride = rowBytes + padX;
     }
@@ -739,19 +738,12 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
         part.data = image.GetBuffer(); part.bytes = image.GetImageSize();
         part.width = image.GetWidth(); part.height = image.GetHeight();
         part.pixelType = image.GetPixelType(); part.valid = true;
-        part.hasStride = image.GetStride(part.stride);
+        part.hasStride = image.GetStride(part.stride); part.padding = image.GetPaddingX();
         return convertImageViewToBuilder(part, builder, capture, frameSequence, rejection, cancelled);
     };
-    const auto directFormat = graphicsPixelFormat(image.GetPixelType());
-    // A color conversion would interpolate the pattern away. Read as monochrome of the same
-    // packing, the samples of a Bayer image are unpacked and stay the codes of the sensor.
-    const auto bayer = packedBayer(image.GetPixelType());
-    const auto sourceType = bayer ? bayer->monoType : image.GetPixelType();
-    if (directFormat != GraphicsImagePixelFormat::Unknown
-        || (!shouldConvertToMono16(sourceType)
-            && image.GetPixelType() != Pylon::PixelType_RGB8planar)) {
-        return asView();
-    }
+    // Only an image with separate color planes needs a conversion; any other keeps the samples of the sensor.
+    const auto sourceType = image.GetPixelType();
+    if (sourceType != Pylon::PixelType_RGB8planar) return asView();
     ImageEvidenceContext evidence;
     evidence.frameSequence = frameSequence;
     evidence.pixelFormat = static_cast<std::uint64_t>(image.GetPixelType());
@@ -771,14 +763,11 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::UnsupportedFormat);
         return asView();
     }
-    const bool mono = shouldConvertToMono16(sourceType);
-    const auto convertedFormat = mono ? GraphicsImagePixelFormat::Mono16 : GraphicsImagePixelFormat::BGR24;
-    const auto sampleBits = mono ? monoSourceBits(sourceType) : std::uint8_t{0U};
+    constexpr auto convertedFormat = GraphicsImagePixelFormat::BGR24;
     const auto rowBytes = GraphicsImageValidation::minimumRowBytes(
         convertedFormat, GraphicsImagePacking::Packed, static_cast<int>(image.GetWidth()));
     Pylon::CImageFormatConverter converter;
-    converter.OutputBitAlignment = Pylon::OutputBitAlignment_MsbAligned;
-    converter.OutputPixelFormat = mono ? Pylon::PixelType_Mono16 : Pylon::PixelType_BGR8packed;
+    converter.OutputPixelFormat = Pylon::PixelType_BGR8packed;
     std::size_t conversionSize = 0U;
     try {
         conversionSize = converter.GetBufferSizeForConversion(sourceType, image.GetWidth(), image.GetHeight());
@@ -802,11 +791,8 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
     if (isCancelled(cancelled)) return false;
     applyFrameId(builder, capture);
     auto out = builder.addImage("image",
-        static_cast<int>(image.GetWidth()), static_cast<int>(image.GetHeight()),
-        bayer ? bayer->format : convertedFormat, "Image", {}, 0,
-        bayer ? GraphicsImagePacking::LowBits : GraphicsImagePacking::Packed);
+        static_cast<int>(image.GetWidth()), static_cast<int>(image.GetHeight()), convertedFormat, "Image");
     out->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(convertedFormat);
-    if (!bayer) out->declaredMonoSourceBits = sampleBits;
     out->sourceFormat = static_cast<int>(image.GetPixelType());
     out->frameSequence = frameSequence;
     CameraAdapterDetail::applyCapture(out.capture(), capture);
@@ -824,17 +810,6 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
         // A black image is published instead of half a conversion, and the failure is counted.
         std::memset(destination, 0, destinationBytes);
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::UnsupportedConversion);
-    }
-    if (sampleBits > 0U && sampleBits < 16U)
-    {
-        const int shift = 16 - sampleBits;
-        for (std::size_t offset = 0; offset + 1U < destinationBytes; offset += 2U)
-        {
-            std::uint16_t value;
-            std::memcpy(&value, destination + offset, sizeof(value));
-            value = static_cast<std::uint16_t>(value >> shift);
-            std::memcpy(destination + offset, &value, sizeof(value));
-        }
     }
     return !isCancelled(cancelled);
 }

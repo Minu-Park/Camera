@@ -103,7 +103,7 @@ Long-running acquisition logs a sampled worker-progress record every ten seconds
 
 A consumer can let pylon receive straight into its own memory with `Camera::setFixedBufferHooks()`. `acquire` gives the buffers before the start, `deliver` hands over one grab result with the index of its buffer, and the buffer returns to pylon when the consumer calls the release function for that index. `releaseAll` runs after grabbing stopped and pylon gave up every buffer. pylon never writes into a buffer that the consumer still holds. Without buffers the capture starts with pylon's own buffers. The same happens when `acquire` throws or pylon refuses the buffers, and then the reason is logged.
 
-The Playground plugin always captures this way, Single and Live, 2D and 3D. A Mono8, Mono10, Mono12, Mono16, 8-bit RGB/BGR or unpacked Bayer image is shown from the memory that pylon wrote, without a copy, and so are the unpacked image parts of a multipart result. Packed (`p` and `Packed`) and YUV images and all ranges and point clouds are converted into other memory. Playground may still copy a frame, for example when every buffer is in use; the plugin does not notice.
+The Playground plugin always captures this way, Single and Live, 2D and 3D. A monochrome, 8-bit RGB/BGR or Bayer image is shown from the memory that pylon wrote, without a copy, and so are the image parts of a multipart result whose format needs no conversion. YUV and planar RGB images and all ranges and point clouds are converted into other memory. Playground may still copy a frame, for example when every buffer is in use; the plugin does not notice.
 
 Multipart 3D buffers remain SDK-owned for the callback duration. Consumers that retain data after the callback must create their own validated representation. Blaze range diagnostics retain the SDK's readable byte count when available and distinguish the SDK-reported row stride from the stride chosen by the adapter.
 
@@ -111,9 +111,10 @@ For ordinary 2D BayerGR8, BayerRG8, BayerGB8 and BayerBG8 images, the adapter
 publishes the matching GE Bayer format and the original one-byte sensor samples.
 It copies only the image bytes, not SDK row padding, into frame-owned storage.
 GE can demosaic the declared pattern for display without replacing the raw frame.
-Bayer10 and Bayer12 also preserve the CFA. Non-packed formats keep their original
-least-significant-aligned 16-bit sample words, and packed ones (`p` and `Packed`) are
-unpacked into such words without changing a sample.
+Bayer10 and Bayer12 also preserve the CFA. Images of 10 and 12 bits keep the storage
+of the camera: 16-bit words with the sample in the low bits, `p` without gaps, or
+`Packed` with two samples in three bytes. The frame says which one it is, and
+`GraphicsImage` consumers read each sample accordingly.
 
 ## Validation
 

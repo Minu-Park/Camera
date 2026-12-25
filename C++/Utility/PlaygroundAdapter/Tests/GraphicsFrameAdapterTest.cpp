@@ -395,11 +395,16 @@ static void verifyWordAlignedBayerFrameDelivery(const PylonGraphicsFrameAdapter&
     }
 }
 
-static void verifyPackedBayerFrameDelivery(const PylonGraphicsFrameAdapter& adapter)
+/** Images whose samples share bytes keep these bytes, and every sample keeps its value. */
+static void verifyPackedFrameDelivery(const PylonGraphicsFrameAdapter& adapter)
 {
-    constexpr unsigned width = 8U, height = 4U, rowBytes = 2U * width;
     using Format = GraphicsImagePixelFormat;
+    using Packing = GraphicsImagePacking;
     const struct { Pylon::EPixelType pylon; Format format; unsigned bits; bool gigEPacked; } cases[] = {
+        {Pylon::PixelType_Mono10p, Format::Mono10, 10U, false},
+        {Pylon::PixelType_Mono12p, Format::Mono12, 12U, false},
+        {Pylon::PixelType_Mono10packed, Format::Mono10, 10U, true},
+        {Pylon::PixelType_Mono12packed, Format::Mono12, 12U, true},
         {Pylon::PixelType_BayerGR10p, Format::BayerGR10, 10U, false},
         {Pylon::PixelType_BayerRG10p, Format::BayerRG10, 10U, false},
         {Pylon::PixelType_BayerGB10p, Format::BayerGB10, 10U, false},
@@ -413,41 +418,51 @@ static void verifyPackedBayerFrameDelivery(const PylonGraphicsFrameAdapter& adap
         {Pylon::PixelType_BayerGB12Packed, Format::BayerGB12, 12U, true},
         {Pylon::PixelType_BayerBG12Packed, Format::BayerBG12, 12U, true},
     };
-    for (const auto& test : cases) {
-        auto image = Pylon::CPylonImage::Create(test.pylon, width, height);
-        auto* const bytes = static_cast<std::uint8_t*>(image.GetBuffer());
-        assert(image.GetImageSize() == width * height * test.bits / 8U);
-        std::memset(bytes, 0, image.GetImageSize());
-        const auto codeAt = [&](unsigned index) { return ((1U << test.bits) - 1U) - 97U * index % 1000U; };
-        for (unsigned index = 0; index < width * height; ++index) {
-            const unsigned code = codeAt(index);
-            if (test.gigEPacked) {
-                // Two samples in three bytes: the high bits of each in the outer bytes.
-                auto* const pair = bytes + index / 2U * 3U;
-                pair[index % 2U * 2U] = static_cast<std::uint8_t>(code >> 4U);
-                pair[1] = static_cast<std::uint8_t>(pair[1] | (code & 0xFU) << (index % 2U * 4U));
-            } else {
-                for (unsigned bit = 0; bit < test.bits; ++bit)
-                    if (code >> bit & 1U) {
-                        const unsigned position = index * test.bits + bit;
-                        bytes[position / 8U] = static_cast<std::uint8_t>(bytes[position / 8U] | 1U << position % 8U);
-                    }
-            }
+    const auto put = [](std::uint8_t* const bytes, const unsigned index, const unsigned code, const auto& test) {
+        if (test.gigEPacked) {
+            // Two samples in three bytes: the high bits of each in the outer bytes.
+            const unsigned low = test.bits - 8U;
+            auto* const pair = bytes + index / 2U * 3U;
+            pair[index % 2U * 2U] = static_cast<std::uint8_t>(code >> low);
+            pair[1] = static_cast<std::uint8_t>(pair[1] | (code & ((1U << low) - 1U)) << (index % 2U * 4U));
+            return;
         }
+        for (unsigned bit = 0; bit < test.bits; ++bit)
+            if (code >> bit & 1U) {
+                const unsigned position = index * test.bits + bit;
+                bytes[position / 8U] = static_cast<std::uint8_t>(bytes[position / 8U] | 1U << position % 8U);
+            }
+    };
+    for (const auto& test : cases) {
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(test.pylon));
+        const unsigned storedBits = test.gigEPacked ? 12U : test.bits;
+        // With 7 pixels in a row, a row of pylon does not end at a byte and the next one starts inside it.
+        for (const unsigned width : {8U, 7U}) {
+            constexpr unsigned height = 4U;
+            const unsigned rowBytes = (width * storedBits + 7U) / 8U;
+            const auto codeAt = [&](unsigned index) { return ((1U << test.bits) - 1U) - 97U * index % 1000U; };
+            auto image = Pylon::CPylonImage::Create(test.pylon, width, height);
+            auto* const bytes = static_cast<std::uint8_t*>(image.GetBuffer());
+            assert(image.GetImageSize() == (width * height * storedBits + 7U) / 8U);
+            std::memset(bytes, 0, image.GetImageSize());
+            std::vector<std::uint8_t> expected(std::size_t{rowBytes} * height, 0U);
+            for (unsigned index = 0; index < width * height; ++index) {
+                put(bytes, index, codeAt(index), test);
+                put(expected.data() + index / width * rowBytes, index % width, codeAt(index), test);
+            }
 
-        TrackedContextSource storage(GraphicsFrameContext::local());
-        std::optional<PylonImageRejection> diagnostic;
-        const auto delivered = adapter.convertGraphicsImageFrame(image, {}, storage, 103U, &diagnostic);
-        assert(delivered && delivered->hasImage() && !diagnostic);
-        const auto& out = delivered->images().front().payload;
-        assert(out.pixelFormat == test.format && out.packing == GraphicsImagePacking::LowBits);
-        assert(out.sourceFormat == static_cast<int>(test.pylon) && out.bitsPerPixel == 16);
-        assert(out.width == width && out.height == height && out.stride == rowBytes);
-        assert(storage.calls == 1U && storage.requestedBytes == rowBytes * height);
-        for (unsigned index = 0; index < width * height; ++index) {
-            std::uint16_t word = 0U;
-            std::memcpy(&word, out.data() + 2U * index, sizeof(word));
-            assert(word == codeAt(index));
+            TrackedContextSource storage(GraphicsFrameContext::local());
+            std::optional<PylonImageRejection> diagnostic;
+            const auto delivered = adapter.convertGraphicsImageFrame(image, {}, storage, 103U, &diagnostic);
+            assert(delivered && delivered->hasImage() && !diagnostic);
+            const auto& out = delivered->images().front().payload;
+            assert(out.pixelFormat == test.format);
+            assert(out.packing == (test.gigEPacked ? Packing::PackedPairs : Packing::Packed));
+            assert(out.sourceFormat == static_cast<int>(test.pylon) && out.bitsPerPixel == static_cast<int>(storedBits));
+            assert(out.width == static_cast<int>(width) && out.height == static_cast<int>(height));
+            assert(out.stride == static_cast<int>(rowBytes));
+            assert(storage.calls == 1U && storage.requestedBytes == expected.size());
+            assert(std::memcmp(out.data(), expected.data(), expected.size()) == 0);
         }
     }
 }
@@ -536,7 +551,7 @@ int main()
     PylonGraphicsFrameAdapter adapter;
     verifyBayer8FrameDelivery(adapter);
     verifyWordAlignedBayerFrameDelivery(adapter);
-    verifyPackedBayerFrameDelivery(adapter);
+    verifyPackedFrameDelivery(adapter);
     verifyCompanionRows(adapter);
     GraphicsLocalFrameContextSource localSource;
     auto publishedFrame = adapter.convertGraphicsImageFrame(source, {}, localSource, 42U);
@@ -1440,13 +1455,7 @@ int main()
         assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG16));
         assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG10));
         assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG12));
-        // Packed and planar formats stay on the copy path.
-        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono10p));
-        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono10packed));
-        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono12p));
-        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono12packed));
-        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG10p));
-        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG12p));
+        // Separate color planes and subsampled colors stay on the copy path.
         assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_RGB8planar));
         assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_YUV422packed));
 
