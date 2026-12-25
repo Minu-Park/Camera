@@ -380,7 +380,7 @@ static void verifyWordAlignedBayerFrameDelivery(const PylonGraphicsFrameAdapter&
         assert(out.pixelFormat == test.format && !diagnostic);
         assert(graphicsImagePixelFormatInfo(out.pixelFormat).cfa == test.cfa);
         assert(graphicsImagePixelFormatInfo(out.pixelFormat).componentBits == test.bits);
-        assert(out.bitAlignment == GraphicsImageBitAlignment::LeastSignificant);
+        assert(out.packing == GraphicsImagePacking::LowBits);
         assert(out.sourceFormat == static_cast<int>(test.pylon) && out.frameSequence == 102U);
         assert(out.width == width && out.height == height && out.stride == rowBytes && out.bitsPerPixel == 16);
         assert(storage.calls == 1U && storage.requestedBytes == rowBytes * height);
@@ -440,7 +440,7 @@ static void verifyPackedBayerFrameDelivery(const PylonGraphicsFrameAdapter& adap
         const auto delivered = adapter.convertGraphicsImageFrame(image, {}, storage, 103U, &diagnostic);
         assert(delivered && delivered->hasImage() && !diagnostic);
         const auto& out = delivered->images().front().payload;
-        assert(out.pixelFormat == test.format && out.bitAlignment == GraphicsImageBitAlignment::LeastSignificant);
+        assert(out.pixelFormat == test.format && out.packing == GraphicsImagePacking::LowBits);
         assert(out.sourceFormat == static_cast<int>(test.pylon) && out.bitsPerPixel == 16);
         assert(out.width == width && out.height == height && out.stride == rowBytes);
         assert(storage.calls == 1U && storage.requestedBytes == rowBytes * height);
@@ -1438,9 +1438,9 @@ int main()
         assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BGRA8packed));
         assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG8));
         assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG16));
-        // Packed, 10/12/14-bit Bayer (GE packs Bayer10/12/14 tightly), and planar formats stay on the copy path.
-        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG10));
-        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG12));
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG10));
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG12));
+        // Packed and planar formats stay on the copy path.
         assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono10p));
         assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono10packed));
         assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono12p));

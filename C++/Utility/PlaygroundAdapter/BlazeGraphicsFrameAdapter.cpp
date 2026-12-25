@@ -247,7 +247,7 @@ struct BlazeImagePlan
     plan.format = bpp == 2U ? GraphicsImagePixelFormat::Mono16
         : bpp == 3U ? GraphicsImagePixelFormat::RGB24
         : bpp == 4U ? GraphicsImagePixelFormat::Mono32 : GraphicsImagePixelFormat::Mono8;
-    plan.rowBytes = GraphicsImageValidation::minimumRowBytes(plan.format, plan.width);
+    plan.rowBytes = GraphicsImageValidation::minimumRowBytes(plan.format, GraphicsImagePacking::Packed, plan.width);
     if (!plan.rowBytes || plan.rowBytes > static_cast<std::size_t>((std::numeric_limits<int>::max)())
         || imageHeight > (std::numeric_limits<std::size_t>::max)() / plan.rowBytes) return false;
     plan.present = true;
