@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Receive images straight into Playground's frame memory. pylon writes unpacked images where they are shown, so they are not copied any more. Images that need a conversion are still written once.
+
 - Give each frame the number that the camera sends as chunk data. Playground numbers the frames of a camera without that chunk.
 
 - Place the points of a Stereo ace half a pixel further right and down. The principal point counts from the corner of the image, but the point cloud was computed for the corners of the pixels instead of their centers.

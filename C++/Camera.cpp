@@ -813,9 +813,15 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                 _currentCamera.SetBufferFactory(fixedFactory.get(), Pylon::Cleanup_None);
                 _currentCamera.MaxNumBuffer = static_cast<std::int64_t>(fixedFactory->size());
                 _currentCamera.StartGrabbing(strategy, GrabLoop_ProvidedByUser);
-            } catch (const GenericException& e) {
-                CameraSystem::syslog(std::string("Fixed buffer StartGrabbing failed, falling back to copy: ")
-                    + e.GetDescription(), true);
+            } catch (...) {
+                // pylon may pass on what the factory threw (std::bad_alloc), not only its own exceptions.
+                std::string cause = "unknown exception";
+                try { throw; }
+                catch (const GenericException& e) { cause = e.GetDescription(); }
+                catch (const std::exception& e) { cause = e.what(); }
+                catch (...) {}
+                CameraSystem::syslog("Capture into the consumer's buffers did not start, so frames are copied: "
+                    + cause, true);
                 try { if (_currentCamera.IsGrabbing()) _currentCamera.StopGrabbing(); } catch (...) {}
                 cleanupFixed();
                 _currentCamera.SetBufferFactory(nullptr);
