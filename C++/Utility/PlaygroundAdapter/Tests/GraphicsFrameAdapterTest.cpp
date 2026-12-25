@@ -1491,7 +1491,7 @@ int main()
         factory.FreeBuffer(p1, c1);
         assert(factory.freedCount() == 2U);
 
-        // Note 3 / Point C: Stereo 3D intensity image part lying aligned inside a fixed buffer stays in place
+        // A Stereo 3D intensity image part lying aligned inside a fixed buffer stays in place
         // while a non-direct 2D format (RGB8planar) on the same fixed-buffer builder falls back cleanly.
         class FixedTestSource final : public GraphicsFrameContextSource
         {
