@@ -780,8 +780,13 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
         const std::size_t minimumBuffers = triggerMode ? 30U : 6U;
         const Pylon::EGrabStrategy strategy = triggerMode ? GrabStrategy_OneByOne : GrabStrategy_LatestImageOnly;
 
+        const auto startGrabbing = [&](Pylon::IBufferFactory* const factory, const std::size_t buffers) {
+            _currentCamera.SetBufferFactory(factory, Pylon::Cleanup_None);
+            _currentCamera.MaxNumBuffer = static_cast<std::int64_t>(buffers);
+            _currentCamera.StartGrabbing(strategy, GrabLoop_ProvidedByUser);
+        };
+        std::size_t payloadBytes = 0U;
         if (fixedHooks.acquire && fixedHooks.deliver) {
-            std::size_t payloadBytes = 0U;
             try {
                 accessFeatures([&](GenApi::INodeMap& nodeMap, std::uint64_t) {
                     auto* payloadNode = nodeMap.GetNode("PayloadSize");
@@ -792,27 +797,22 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
             } catch (...) {
                 payloadBytes = 0U;
             }
-            if (payloadBytes > 0U) {
+        }
+        if (payloadBytes > 0U) {
+            // Whatever keeps the consumer's buffers from being used, the capture itself can still run.
+            try {
                 auto factory = std::make_shared<FixedBufferFactory>();
                 std::weak_ptr<FixedBufferFactory> weakFactory(factory);
                 auto addresses = fixedHooks.acquire(payloadBytes, minimumBuffers,
                     [weakFactory](const std::size_t index) {
                         if (const auto live = weakFactory.lock()) live->releaseBuffer(index);
                     });
-                if (addresses.size() >= minimumBuffers) {
-                    factory->configure(std::move(addresses), payloadBytes);
+                if (!addresses.empty()) {
                     fixedFactory = std::move(factory);
-                } else if (!addresses.empty() && fixedHooks.releaseAll) {
-                    try { fixedHooks.releaseAll(); } catch (...) {}
+                    if (addresses.size() < minimumBuffers) throw std::runtime_error("the consumer gave too few buffers");
+                    fixedFactory->configure(std::move(addresses), payloadBytes);
+                    startGrabbing(fixedFactory.get(), fixedFactory->size());
                 }
-            }
-        }
-
-        if (fixedFactory) {
-            try {
-                _currentCamera.SetBufferFactory(fixedFactory.get(), Pylon::Cleanup_None);
-                _currentCamera.MaxNumBuffer = static_cast<std::int64_t>(fixedFactory->size());
-                _currentCamera.StartGrabbing(strategy, GrabLoop_ProvidedByUser);
             } catch (...) {
                 // pylon may pass on what the factory threw (std::bad_alloc), not only its own exceptions.
                 std::string cause = "unknown exception";
@@ -824,15 +824,9 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                     + cause, true);
                 try { if (_currentCamera.IsGrabbing()) _currentCamera.StopGrabbing(); } catch (...) {}
                 cleanupFixed();
-                _currentCamera.SetBufferFactory(nullptr);
-                _currentCamera.MaxNumBuffer = static_cast<std::int64_t>(minimumBuffers);
-                _currentCamera.StartGrabbing(strategy, GrabLoop_ProvidedByUser);
             }
-        } else {
-            _currentCamera.SetBufferFactory(nullptr);
-            _currentCamera.MaxNumBuffer = static_cast<std::int64_t>(minimumBuffers);
-            _currentCamera.StartGrabbing(strategy, GrabLoop_ProvidedByUser);
         }
+        if (!fixedFactory) startGrabbing(nullptr, minimumBuffers);
 
         _isRunning.store(true, std::memory_order_release);
         _frameTarget.store(frames, std::memory_order_release);

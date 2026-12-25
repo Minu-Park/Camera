@@ -15,6 +15,7 @@
 #include <mutex>
 #include <new>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -41,11 +42,9 @@ void captureLive(Camera& camera)
     const auto started = camera.startAcquisition(CameraAcquisitionAction::Live);
     if (!started.started) std::fprintf(stderr, "Live did not start: %s\n", started.reason.c_str());
     assert(started.started);
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (camera.runtimeDiagnostics().delivered < 2) {
-        assert(std::chrono::steady_clock::now() < deadline);
+    // The CTest timeout ends a run in which no frame arrives.
+    while (camera.runtimeDiagnostics().delivered < 2)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
-    }
 }
 
 } // namespace
@@ -173,11 +172,8 @@ int main()
 
         camera.setFixedBufferHooks(hooks);
         captureLive(camera);
-        const auto wait10 = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (directDeliveries.load(std::memory_order_acquire) < 12) {
-            assert(std::chrono::steady_clock::now() < wait10);
+        while (directDeliveries.load(std::memory_order_acquire) < 12)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
         // Verify held buffer was never overwritten while 11+ more frames arrived!
         {
             std::lock_guard<std::mutex> lock(fixedMutex);
@@ -200,14 +196,36 @@ int main()
         directDeliveries.store(0);
         heldIndex.reset();
         captureLive(camera);
-        const auto waitSecond = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-        while (directDeliveries.load(std::memory_order_acquire) < 3) {
-            assert(std::chrono::steady_clock::now() < waitSecond);
+        while (directDeliveries.load(std::memory_order_acquire) < 3)
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
-        }
         camera.stop();
         assert(releaseAllCalls.load() == 2);
         assert(acquiredPayloadBytes != 0U && acquiredPayloadBytes <= firstPayload);
+
+        // A consumer that cannot give its buffers costs the capture nothing but the copy, and the reason is logged.
+        {
+            CameraFixedBufferHooks refusing = hooks;
+            refusing.acquire = [](std::size_t, std::size_t, std::function<void(std::size_t)>) -> std::vector<void*> {
+                throw std::runtime_error("No memory for frame buffers.");
+            };
+            camera.setFixedBufferHooks(refusing);
+            directDeliveries.store(0);
+            captureLive(camera);
+            camera.stop();
+            assert(directDeliveries.load() == 0 && releaseAllCalls.load() == 2);
+            std::lock_guard<std::mutex> lock(logMutex);
+            assert(std::any_of(warnings.begin(), warnings.end(), [](const std::string& message) {
+                return message.find("No memory for frame buffers.") != std::string::npos;
+            }));
+        }
+        // The next capture uses the buffers again.
+        camera.setFixedBufferHooks(hooks);
+        heldIndex.reset();
+        captureLive(camera);
+        while (directDeliveries.load(std::memory_order_acquire) < 3)
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        camera.stop();
+        assert(releaseAllCalls.load() == 3);
         camera.setFixedBufferHooks({});
     }
 
