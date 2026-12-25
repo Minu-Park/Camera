@@ -423,7 +423,7 @@ private:
     {
         if (_cancelled.load(std::memory_order_acquire) || !_fixedBuffers) return false;
         try {
-            GraphicsFrameBuilder builder = frameBuilder(_fixedBuffers, bufferIndex, 0U);
+            GraphicsFrameBuilder builder = frameBuilder(_fixedBuffers, bufferIndex);
             const PylonScene3DProfile profile = _camera ? _camera->scene3DProfile() : PylonScene3DProfile{};
             const bool isMultiPart = profile.family != PylonScene3DProfile::DeviceFamily::Image2D;
             bool added = false;
