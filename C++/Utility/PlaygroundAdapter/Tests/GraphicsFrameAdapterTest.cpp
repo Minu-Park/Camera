@@ -796,6 +796,7 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     stereoParts.range = {}; stereoParts.disparity = disparityPart;
     stereoParts.originals = {intensityPart, confidencePart, disparityPart};
     profile.family = PylonScene3DProfile::DeviceFamily::StereoAce;
+    profile.geometry = PylonScene3DProfile::GeometryKind::DisparityReconstruction;
     profile.coordinateScale = 0.5; profile.coordinateOffset = 0.0;
     profile.baseline = 0.1; profile.focalLength = 100.0;
     const auto ace = adapter.convertStereoParts(stereoParts, profile, storage, 1102U);
