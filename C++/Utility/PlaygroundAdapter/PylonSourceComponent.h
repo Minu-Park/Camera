@@ -5,6 +5,7 @@
 #include <pylon/PixelType.h>
 #include <GraphicsEngine/GraphicsFrame.h>
 
+#include <atomic>
 #include <initializer_list>
 #include <optional>
 #include <limits>
@@ -37,13 +38,6 @@ namespace CameraAdapterDetail {
 // pylon exposes EPixelType, not the camera's own PixelFormat enum/namespace.
 // Preserve the reported SDK code and attach only documented standard equivalences.
 // See pylon PixelType.h and Basler Image Handling Support / EPixelType.
-[[nodiscard]] inline std::optional<GraphicsFormatIdentity> pylonReportedFormat(Pylon::EPixelType type)
-{
-    if (type == Pylon::PixelType_Undefined) return std::nullopt;
-    return GraphicsFormatIdentity{GraphicsFormatAuthority::Vendor,
-        static_cast<std::uint32_t>(type), std::nullopt, "Basler.pylon.EPixelType"};
-}
-
 [[nodiscard]] inline std::optional<GraphicsFormatIdentity> standardPylonLayout(Pylon::EPixelType type)
 {
     const char* authority = GraphicsFormatAuthority::Pfnc;
@@ -125,16 +119,30 @@ namespace CameraAdapterDetail {
     return GraphicsFormatIdentity{authority, code, std::nullopt, {}};
 }
 
-[[nodiscard]] inline GraphicsSampleComponentLayout pylonSourceLayout(
+inline void describePylonSourceLayout(GraphicsSampleComponentLayout& layout,
     const CameraStereoPartView& source)
 {
-    GraphicsSampleComponentLayout layout;
-    layout.format = pylonReportedFormat(source.pixelType);
+    // Reassign every logical report, but retain the string and vector capacity
+    // when a normal next frame describes a compatible single component.
+    if (source.pixelType == Pylon::PixelType_Undefined) {
+        layout.format.reset();
+    } else {
+        if (!layout.format) layout.format.emplace();
+        layout.format->authority = GraphicsFormatAuthority::Vendor;
+        layout.format->code = static_cast<std::uint32_t>(source.pixelType);
+        layout.format->namespaceCode.reset();
+        layout.format->vendorAuthority = "Basler.pylon.EPixelType";
+    }
+    layout.reportedFormatName.clear();
+    layout.source = {};
+    layout.extent.reset();
     layout.standardLayoutFormat = standardPylonLayout(source.pixelType);
     layout.source.componentType = source.componentType;
     if (source.width && source.height)
         layout.extent = GraphicsSampleExtent{source.width, source.height};
-    GraphicsSamplePartLayout part;
+    layout.parts.resize(1U);
+    auto& part = layout.parts.front();
+    part = {};
     part.extent = layout.extent;
     part.source.reportedWidth = source.width;
     part.source.reportedHeight = source.height;
@@ -146,7 +154,7 @@ namespace CameraAdapterDetail {
     // packed image pylon deliberately reports no stride (ComputeStride).
     if (layout.extent && !Pylon::IsPlanar(source.pixelType) && !Pylon::IsYUVSemiplanar(source.pixelType)) {
         part.kind = GraphicsSampleStorageKind::Raster;
-        if (source.hasStride && source.stride && source.stride <= (std::numeric_limits<std::size_t>::max)() / 8U
+        if (source.bytes && source.hasStride && source.stride && source.stride <= (std::numeric_limits<std::size_t>::max)() / 8U
             && source.height - 1U <= (source.bytes - 1U) / source.stride)
             part.raster = GraphicsRasterLayout{GraphicsSampleRowBoundary::LinePadded, source.stride * 8U};
         else if (!source.hasStride && !source.padding && Pylon::IsPacked(source.pixelType))
@@ -179,9 +187,45 @@ namespace CameraAdapterDetail {
             }
         }
     }
-    layout.parts.push_back(std::move(part));
+
+}
+
+
+[[nodiscard]] inline GraphicsSampleComponentLayout pylonSourceLayout(const CameraStereoPartView& source)
+{
+    GraphicsSampleComponentLayout layout;
+    describePylonSourceLayout(layout, source);
     return layout;
 }
+
+/** Adapter-owned metadata-only scratch. Never retains source pointers or
+ * samples. A concurrent or nested call uses its own local descriptor instead
+ * of waiting or overwriting an in-use scratch. The builder copies the layout
+ * within the visit, so published frames do not borrow it.
+ */
+class PylonSourceLayoutScratch
+{
+public:
+    template<typename Visit>
+    void with(const CameraStereoPartView& source, Visit&& visit) const
+    {
+        if (active_.test_and_set(std::memory_order_acquire)) {
+            const auto local = pylonSourceLayout(source);
+            visit(local);
+            return;
+        }
+        struct Guard {
+            std::atomic_flag& active;
+            ~Guard() { active.clear(std::memory_order_release); }
+        } guard{active_};
+        describePylonSourceLayout(layout_, source);
+        visit(static_cast<const GraphicsSampleComponentLayout&>(layout_));
+    }
+
+private:
+    mutable std::atomic_flag active_ = ATOMIC_FLAG_INIT;
+    mutable GraphicsSampleComponentLayout layout_;
+};
 
 inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampleComponentLayout& layout,
                        const GraphicsSamplePartSource* parts, const std::size_t count,
@@ -236,16 +280,18 @@ inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampl
 }
 
 [[nodiscard]] inline bool retainPylonPart(GraphicsFrameBuilder& builder, const CameraStereoPartView& part,
+                                          const PylonSourceLayoutScratch& scratch,
                                           const CameraCaptureFacts& capture, const std::string_view role,
                                           bool* exactImageView = nullptr)
 {
     if (exactImageView) *exactImageView = false;
     if (!part.data || !part.bytes) return false;
-    const auto layout = pylonSourceLayout(part);
-    if (exactImageView)
-        *exactImageView = graphicsSourceCanAliasImage(layout, 0U, part.bytes);
-    retainPylonSource(builder, layout, {{part.data, part.bytes}}, capture,
-                     part.orientation, pylonPartId(part, role), "Original component");
+    scratch.with(part, [&](const auto& layout) {
+        if (exactImageView)
+            *exactImageView = graphicsSourceCanAliasImage(layout, 0U, part.bytes);
+        retainPylonSource(builder, layout, {{part.data, part.bytes}}, capture,
+                         part.orientation, pylonPartId(part, role), "Original component");
+    });
     return true;
 }
 

@@ -758,7 +758,49 @@ static void verifyCanonicalImageSources(const PylonGraphicsFrameAdapter& adapter
     assert(bgr.payload.data()[0] == 30U && bgr.payload.data()[1] == 20U && bgr.payload.data()[2] == 10U);
     assert(bgr.descriptor.derivedFromSources.size() == 1U
         && !bgr.descriptor.derivedFromSources.front().partIndex);
-    std::puts("Camera canonical 10 normal source cases: padding/reserve, PFNC dense/repacked, word/CFA/GigE, YUV derived, signed raw, RGB8 planar: PASS");
+    // A retained published component must not refer to reusable descriptor
+    // scratch. Alternate ordinary formats, widths, padding and source facts
+    // while holding the first frame. Also exercise an ordinary nested
+    // descriptor visit without overwriting the outer source description.
+    {
+        const std::uint8_t samplesA[] = {1,2,0xab,3,4,0xcd};
+        const std::uint8_t samplesB[] = {8,7,6,5};
+        CameraStereoPartView first;
+        first.valid = first.hasStride = first.paddingReported = true;
+        first.data = samplesA; first.bytes = sizeof(samplesA); first.width = 2; first.height = 2;
+        first.pixelType = Pylon::PixelType_Mono8; first.stride = 3U; first.padding = 1U;
+        first.index = 7U; first.componentType = Pylon::ComponentType_Intensity;
+        CameraStereoPartView second;
+        second.valid = second.hasStride = true;
+        second.data = samplesB; second.bytes = sizeof(samplesB); second.width = 4; second.height = 1;
+        second.pixelType = Pylon::PixelType_Mono8signed; second.stride = 4U;
+        CameraAdapterDetail::PylonSourceLayoutScratch scratch;
+        scratch.with(first, [&](const auto& outer) {
+            scratch.with(second, [&](const auto& inner) {
+                assert(inner.format->code == static_cast<std::uint32_t>(second.pixelType));
+                assert(!inner.source.componentType && !inner.parts[0].source.partId);
+                assert(!inner.parts[0].source.reportedXPadding);
+            });
+            assert(outer.format->code == static_cast<std::uint32_t>(first.pixelType));
+            assert(outer.parts[0].source.partId == 7U && outer.parts[0].source.reportedXPadding == 1U);
+        });
+        const auto held = adapter.convertImageViewFrame(first, storage, 1008U);
+        assert(held && held->hasImage());
+        const auto latest = adapter.convertImageViewFrame(second, storage, 1009U);
+        assert(latest && latest->images().empty());
+        const auto& a = held->sourceComponents().front().payload;
+        const auto& b = latest->sourceComponents().front().payload;
+        assert(a.layout.format->code == static_cast<std::uint32_t>(first.pixelType));
+        assert(a.layout.source.componentType == first.componentType && a.layout.parts[0].source.partId == 7U);
+        assert(a.layout.parts[0].source.reportedXPadding == 1U && !b.layout.parts[0].source.reportedXPadding);
+        assert(b.layout.format->code == static_cast<std::uint32_t>(second.pixelType));
+        assert(!b.layout.source.componentType && !b.layout.parts[0].source.partId);
+        assert(std::memcmp(a.partBytes[0].data(), samplesA, sizeof(samplesA)) == 0);
+        assert(std::memcmp(b.partBytes[0].data(), samplesB, sizeof(samplesB)) == 0);
+        assert(held->images().front().payload.data() == a.partBytes[0].data());
+    }
+
+    std::puts("Camera canonical normal source cases: padding/reserve, PFNC dense/repacked, word/CFA/GigE, YUV derived, signed raw, RGB8 planar, retained descriptor/nested visit: PASS");
 }
 
 static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& adapter)
@@ -903,8 +945,9 @@ static void measureCanonicalWarmNormalAllocations(const PylonGraphicsFrameAdapte
     blaze.confidence = {reinterpret_cast<const std::uint8_t*>(confidence), 4U, Pylon::PixelType_Confidence16,
         sizeof(confidence), 2, 2, 2U};
     blaze.hasIntensity = blaze.hasConfidence = true;
+    BlazeGraphicsFrameAdapter blazeAdapter;
     reportCanonicalWarmAllocations("Camera blaze", [&](GraphicsFrameContextSource& storage, int index) {
-        return BlazeGraphicsFrameAdapter{}.convertSource(blaze, storage, index);
+        return blazeAdapter.convertSource(blaze, storage, index);
     });
 }
 

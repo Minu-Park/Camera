@@ -576,11 +576,14 @@ bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
         return false;
     }
     if (isCancelled(cancelled)) return false;
-    const auto sourceLayout = pylonSourceLayout(part);
+    bool exactImageView = false;
     applyFrameId(builder, capture);
-    retainPylonSource(builder, sourceLayout, {{part.data, part.bytes}}, capture, part.orientation);
-    if (graphicsSourceCanAliasImage(sourceLayout, 0U, part.bytes)
-        && part.orientation != Pylon::ImageOrientation_BottomUp) {
+    _sourceLayout.with(part, [&](const auto& layout) {
+        exactImageView = graphicsSourceCanAliasImage(layout, 0U, part.bytes)
+            && part.orientation != Pylon::ImageOrientation_BottomUp;
+        retainPylonSource(builder, layout, {{part.data, part.bytes}}, capture, part.orientation);
+    });
+    if (exactImageView) {
         addPylonAlias(builder, part, capture, frameSequence);
         return !isCancelled(cancelled);
     }
@@ -681,10 +684,15 @@ bool PylonGraphicsFrameAdapter::addDirectImageToBuilder(
     part.hasStride = result->GetStride(part.stride); part.paddingReported = true;
     if (!part.data || !part.bytes || part.bytes > result->GetBufferSize() || !part.width || !part.height)
         return false;
-    const auto layout = pylonSourceLayout(part);
-    if (!graphicsSourceCanAliasImage(layout, 0U, part.bytes)) return false;
-    applyFrameId(builder, capture);
-    retainPylonSource(builder, layout, {{part.data, part.bytes}}, capture);
+    bool exactImageView = false;
+    _sourceLayout.with(part, [&](const auto& layout) {
+        exactImageView = graphicsSourceCanAliasImage(layout, 0U, part.bytes);
+        if (exactImageView) {
+            applyFrameId(builder, capture);
+            retainPylonSource(builder, layout, {{part.data, part.bytes}}, capture);
+        }
+    });
+    if (!exactImageView) return false;
     addPylonAlias(builder, part, capture, frameSequence);
     (void)rejection;
     return !isCancelled(cancelled);
@@ -838,15 +846,15 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     if (!parts.originals.empty()) {
         for (const auto& original : parts.originals) {
             bool exactImageView = false;
-            retained = retainPylonPart(builder, original, capture, "component", &exactImageView) || retained;
+            retained = retainPylonPart(builder, original, _sourceLayout, capture, "component", &exactImageView) || retained;
             if (parts.intensity.IsValid() && original.index == parts.intensity.index) intensityAlias = exactImageView;
             if (parts.range.IsValid() && original.index == parts.range.index) rangeAlias = exactImageView;
             if (parts.disparity.IsValid() && original.index == parts.disparity.index) disparityAlias = exactImageView;
         }
     } else {
-        retained = retainPylonPart(builder, parts.intensity, capture, "intensity", &intensityAlias) || retained;
-        retained = retainPylonPart(builder, parts.range, capture, "range", &rangeAlias) || retained;
-        retained = retainPylonPart(builder, parts.disparity, capture, "disparity", &disparityAlias) || retained;
+        retained = retainPylonPart(builder, parts.intensity, _sourceLayout, capture, "intensity", &intensityAlias) || retained;
+        retained = retainPylonPart(builder, parts.range, _sourceLayout, capture, "range", &rangeAlias) || retained;
+        retained = retainPylonPart(builder, parts.disparity, _sourceLayout, capture, "disparity", &disparityAlias) || retained;
     }
     if (!plan.image.present && plan.range.kind == StereoRangeKind::None) return retained;
     const auto imageSourceId = pylonPartId(parts.intensity, "intensity");

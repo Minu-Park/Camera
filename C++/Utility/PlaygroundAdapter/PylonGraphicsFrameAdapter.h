@@ -130,4 +130,5 @@ public:
 
 private:
     BlazeGraphicsFrameAdapter _blazeAdapter;
+    CameraAdapterDetail::PylonSourceLayoutScratch _sourceLayout;
 };

@@ -87,4 +87,6 @@ public:
         std::uint64_t frameSequence = 0U,
         std::optional<PylonRangeRejection>* rejection = nullptr,
         PylonFrameAnomalies* anomalies = nullptr) const;
+private:
+    CameraAdapterDetail::PylonSourceLayoutScratch _sourceLayout;
 };

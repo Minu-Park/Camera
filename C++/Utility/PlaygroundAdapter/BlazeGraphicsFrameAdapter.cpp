@@ -255,6 +255,7 @@ struct BlazeImagePlan
 bool buildBlazeToBuilder(
     const BlazeRangeSource& source,
     GraphicsFrameBuilder& builder,
+    const CameraAdapterDetail::PylonSourceLayoutScratch& scratch,
     const CameraCaptureFacts* capture,
     const std::uint64_t frameSequence,
     std::optional<PylonRangeRejection>* rejection,
@@ -306,15 +307,15 @@ bool buildBlazeToBuilder(
     if (!source.originalParts.empty()) {
         for (const auto& part : source.originalParts) {
             bool exactImageView = false;
-            retained = CameraAdapterDetail::retainPylonPart(builder, part, facts, "component", &exactImageView) || retained;
+            retained = CameraAdapterDetail::retainPylonPart(builder, part, scratch, facts, "component", &exactImageView) || retained;
             if (rangeOriginal.valid && part.index == rangeOriginal.index) rangeAlias = exactImageView;
             if (intensityOriginal.valid && part.index == intensityOriginal.index) intensityAlias = exactImageView;
             if (confidenceOriginal.valid && part.index == confidenceOriginal.index) confidenceAlias = exactImageView;
         }
     } else {
-        retained = CameraAdapterDetail::retainPylonPart(builder, rangeOriginal, facts, "range", &rangeAlias) || retained;
-        retained = CameraAdapterDetail::retainPylonPart(builder, intensityOriginal, facts, "intensity", &intensityAlias) || retained;
-        retained = CameraAdapterDetail::retainPylonPart(builder, confidenceOriginal, facts, "confidence", &confidenceAlias) || retained;
+        retained = CameraAdapterDetail::retainPylonPart(builder, rangeOriginal, scratch, facts, "range", &rangeAlias) || retained;
+        retained = CameraAdapterDetail::retainPylonPart(builder, intensityOriginal, scratch, facts, "intensity", &intensityAlias) || retained;
+        retained = CameraAdapterDetail::retainPylonPart(builder, confidenceOriginal, scratch, facts, "confidence", &confidenceAlias) || retained;
     }
     const bool hasRange = source.coordinates && source.coordinateReadableBytes != 0U && !source.rangeAsImage;
     const bool rawRangeImage = source.rangeAsImage && source.rawRange.data && source.rawRange.readableBytes
@@ -578,7 +579,7 @@ bool BlazeGraphicsFrameAdapter::convertSourceToBuilder(
     std::optional<PylonRangeRejection>* rejection,
     PylonFrameAnomalies* anomalies) const
 {
-    return buildBlazeToBuilder(source, builder, capture, frameSequence, rejection, anomalies);
+    return buildBlazeToBuilder(source, builder, _sourceLayout, capture, frameSequence, rejection, anomalies);
 }
 
 std::optional<GraphicsFrame> BlazeGraphicsFrameAdapter::convertSource(
@@ -634,7 +635,7 @@ bool BlazeGraphicsFrameAdapter::convertGraphicsFrameToBuilder(
         bool retained = false;
         const CameraCaptureFacts emptyCapture{};
         for (const auto& original : originalParts)
-            retained = CameraAdapterDetail::retainPylonPart(builder, original,
+            retained = CameraAdapterDetail::retainPylonPart(builder, original, _sourceLayout,
                 capture ? *capture : emptyCapture, "component") || retained;
         return retained;
     }
@@ -684,5 +685,5 @@ bool BlazeGraphicsFrameAdapter::convertGraphicsFrameToBuilder(
     if (const auto confidence = scalarComponentSource(parts.confidence, width, height)) {
         source.confidence = *confidence; source.confidence.partIndex = parts.confidenceIndex; source.hasConfidence = true;
     }
-    return buildBlazeToBuilder(source, builder, capture, frameSequence, rejection, anomalies);
+    return buildBlazeToBuilder(source, builder, _sourceLayout, capture, frameSequence, rejection, anomalies);
 }
