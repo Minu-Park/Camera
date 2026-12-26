@@ -160,34 +160,33 @@ inline void describePylonSourceLayout(GraphicsSampleComponentLayout& layout,
         else if (!source.hasStride && !source.padding && Pylon::IsPacked(source.pixelType))
             part.raster = GraphicsRasterLayout{GraphicsSampleRowBoundary::ImageContinuous, std::nullopt};
     }
-    if (layout.standardLayoutFormat) {
-        // Grouped GigE bytes are not little-endian scalar words or a PFNC bitstream.
-        if (layout.standardLayoutFormat->authority == GraphicsFormatAuthority::GigEVision) {
-            part.byteOrder = GraphicsSampleByteOrder::NotApplicable;
-            part.bitOrder = GraphicsSampleBitOrder::NotApplicable;
-        } else if (Pylon::IsPackedInLsbFormat(source.pixelType)) {
-            part.byteOrder = GraphicsSampleByteOrder::NotApplicable;
-            part.bitOrder = GraphicsSampleBitOrder::LeastSignificantFirst;
-        } else {
-            switch (source.pixelType) {
-            case Pylon::PixelType_Mono10: case Pylon::PixelType_Mono12: case Pylon::PixelType_Mono16:
-            case Pylon::PixelType_BayerGR10: case Pylon::PixelType_BayerGR12: case Pylon::PixelType_BayerGR16:
-            case Pylon::PixelType_BayerRG10: case Pylon::PixelType_BayerRG12: case Pylon::PixelType_BayerRG16:
-            case Pylon::PixelType_BayerGB10: case Pylon::PixelType_BayerGB12: case Pylon::PixelType_BayerGB16:
-            case Pylon::PixelType_BayerBG10: case Pylon::PixelType_BayerBG12: case Pylon::PixelType_BayerBG16:
-            case Pylon::PixelType_Coord3D_C16: case Pylon::PixelType_Coord3D_ABC32f:
-            case Pylon::PixelType_Confidence16:
-            case Pylon::PixelType_RGB10packed: case Pylon::PixelType_BGR10packed:
-            case Pylon::PixelType_RGB12packed: case Pylon::PixelType_BGR12packed:
-            case Pylon::PixelType_RGB16packed:
-            case Pylon::PixelType_BiColorRGBG10: case Pylon::PixelType_BiColorBGRG10:
-            case Pylon::PixelType_BiColorRGBG12: case Pylon::PixelType_BiColorBGRG12:
-                part.byteOrder = GraphicsSampleByteOrder::LittleEndian; break;
-            default: break;
-            }
+    // Pylon explicitly describes its LSB-packed storage even for
+    // SDK-specific codes whose canonical PFNC identity is not established.
+    if (layout.standardLayoutFormat
+        && layout.standardLayoutFormat->authority == GraphicsFormatAuthority::GigEVision) {
+        part.byteOrder = GraphicsSampleByteOrder::NotApplicable;
+        part.bitOrder = GraphicsSampleBitOrder::NotApplicable;
+    } else if (Pylon::IsPackedInLsbFormat(source.pixelType)) {
+        part.byteOrder = GraphicsSampleByteOrder::NotApplicable;
+        part.bitOrder = GraphicsSampleBitOrder::LeastSignificantFirst;
+    } else if (layout.standardLayoutFormat) {
+        switch (source.pixelType) {
+        case Pylon::PixelType_Mono10: case Pylon::PixelType_Mono12: case Pylon::PixelType_Mono16:
+        case Pylon::PixelType_BayerGR10: case Pylon::PixelType_BayerGR12: case Pylon::PixelType_BayerGR16:
+        case Pylon::PixelType_BayerRG10: case Pylon::PixelType_BayerRG12: case Pylon::PixelType_BayerRG16:
+        case Pylon::PixelType_BayerGB10: case Pylon::PixelType_BayerGB12: case Pylon::PixelType_BayerGB16:
+        case Pylon::PixelType_BayerBG10: case Pylon::PixelType_BayerBG12: case Pylon::PixelType_BayerBG16:
+        case Pylon::PixelType_Coord3D_C16: case Pylon::PixelType_Coord3D_ABC32f:
+        case Pylon::PixelType_Confidence16:
+        case Pylon::PixelType_RGB10packed: case Pylon::PixelType_BGR10packed:
+        case Pylon::PixelType_RGB12packed: case Pylon::PixelType_BGR12packed:
+        case Pylon::PixelType_RGB16packed:
+        case Pylon::PixelType_BiColorRGBG10: case Pylon::PixelType_BiColorBGRG10:
+        case Pylon::PixelType_BiColorRGBG12: case Pylon::PixelType_BiColorBGRG12:
+            part.byteOrder = GraphicsSampleByteOrder::LittleEndian; break;
+        default: break;
         }
     }
-
 }
 
 

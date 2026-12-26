@@ -259,7 +259,7 @@ void copyContinuousRows(std::uint8_t* const destination, const std::size_t desti
 constexpr std::size_t kIntMax = static_cast<std::size_t>((std::numeric_limits<int>::max)());
 constexpr std::size_t kSizeMax = (std::numeric_limits<std::size_t>::max)();
 
-void addPylonAlias(GraphicsFrameBuilder& builder, const CameraStereoPartView& part,
+GraphicsFrameBuilder::Image addPylonAlias(GraphicsFrameBuilder& builder, const CameraStereoPartView& part,
                    const CameraCaptureFacts& capture, std::uint64_t frameSequence)
 {
     auto image = builder.addSourceImageView("image", "source-image", 0U, "Image");
@@ -268,6 +268,7 @@ void addPylonAlias(GraphicsFrameBuilder& builder, const CameraStereoPartView& pa
     image->sourceFormat = static_cast<int>(part.pixelType);
     image->frameSequence = frameSequence;
     CameraAdapterDetail::applyCapture(image.capture(), capture);
+    return image;
 }
 
 
@@ -347,12 +348,24 @@ struct StereoImagePlan
  * from the sample count. `because` records the reason a Range view is unavailable.
  */
 [[nodiscard]] StereoImagePlan planStereoImage(const CameraStereoPartView& part, const StereoReport& report,
-    const PylonRangeRejection::Reason absentReason, const std::optional<PylonRangeRejection::Reason> because)
+    const PylonRangeRejection::Reason absentReason, const std::optional<PylonRangeRejection::Reason> because,
+    const bool exactImageView)
 {
     using Reason = StereoReport::Reason;
     StereoImagePlan plan;
     if (!part.IsValid()) { report.add(part, absentReason); return plan; }
     if (!part.data || !part.bytes) { report.add(part, Reason::MissingData); return plan; }
+    if (exactImageView) {
+        // The retained canonical layout already qualifies the actual
+        // standard typed view. Its format is resolved by the builder;
+        // do not demote a known CFA or packed image to raw or Mono.
+        if (because) report.add(part, *because);
+        plan.present = true;
+        plan.width = static_cast<int>(part.width);
+        plan.height = static_cast<int>(part.height);
+        plan.stride = part.stride;
+        return plan;
+    }
     auto format = graphicsPixelFormat(part.pixelType);
     switch (part.pixelType) {
     case Pylon::PixelType_Coord3D_C8: case Pylon::PixelType_Confidence8:
@@ -434,7 +447,7 @@ struct StereoPlan
 
 [[nodiscard]] StereoRangePlan planStereoRange(const CameraStereoPartView& part,
     const PylonScene3DProfile& profile, const bool ace, const StereoImagePlan& intensity,
-    const CameraStereoPartView& intensityPart, const StereoReport& report)
+    const CameraStereoPartView& intensityPart, const StereoReport& report, const bool rangeAlias)
 {
     using Reason = StereoReport::Reason;
     StereoRangePlan plan;
@@ -467,7 +480,7 @@ struct StereoPlan
         }
     }
     if (plan.kind == StereoRangeKind::None) {
-        plan.raw = planStereoImage(part, report, Reason::MissingRange, because);
+        plan.raw = planStereoImage(part, report, Reason::MissingRange, because, rangeAlias);
         if (plan.raw.present) plan.kind = StereoRangeKind::Raw;
         return plan;
     }
@@ -486,15 +499,16 @@ struct StereoPlan
 
 /** Plans every part; the range part reports first and needs the intensity layout for its channels. */
 [[nodiscard]] StereoPlan planStereo(const StereoParts& parts,
-    const PylonScene3DProfile& profile, const bool ace, const StereoReport& report)
+    const PylonScene3DProfile& profile, const bool ace, const StereoReport& report,
+    const bool intensityAlias, const bool rangeAlias)
 {
     StereoPlan plan;
     const auto& rangePart = ace ? parts.disparity : parts.range;
     // The first plan of the intensity reports nothing, so that the range part reports first.
     const StereoReport quiet;
-    const auto intensity = planStereoImage(parts.intensity, quiet, StereoReport::Reason::MissingData, std::nullopt);
-    plan.range = planStereoRange(rangePart, profile, ace, intensity, parts.intensity, report);
-    plan.image = planStereoImage(parts.intensity, report, StereoReport::Reason::MissingData, std::nullopt);
+    const auto intensity = planStereoImage(parts.intensity, quiet, StereoReport::Reason::MissingData, std::nullopt, intensityAlias);
+    plan.range = planStereoRange(rangePart, profile, ace, intensity, parts.intensity, report, rangeAlias);
+    plan.image = planStereoImage(parts.intensity, report, StereoReport::Reason::MissingData, std::nullopt, intensityAlias);
     return plan;
 }
 
@@ -584,7 +598,18 @@ bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
         retainPylonSource(builder, layout, {{part.data, part.bytes}}, capture, part.orientation);
     });
     if (exactImageView) {
-        addPylonAlias(builder, part, capture, frameSequence);
+        auto image = addPylonAlias(builder, part, capture, frameSequence);
+        // Preserve the ordinary 2D adapter's synchronous storage-admission
+        // and diagnostic contract. The handle commits the already declared
+        // original source once; it does not grant writable alias pixels.
+        if (!image) {
+            const auto rowBytes = GraphicsImageValidation::minimumRowBytes(
+                image->pixelFormat, image->packing, image->width);
+            recordImageRejection(rejection, evidence, PylonImageRejection::Reason::StorageRefused,
+                PylonImageRejection::Conversion::Copy, image->stride, rowBytes,
+                static_cast<std::uint64_t>(image->stride) * image->height);
+            return false;
+        }
         return !isCancelled(cancelled);
     }
     const auto intMax = kIntMax;
@@ -838,7 +863,6 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     }
     StereoReport report;
     report.first = rangeRejection; report.list = anomalies; report.sequence = frameSequence;
-    const StereoPlan plan = planStereo(parts, profile, ace, report);
     if (isCancelled(cancelled)) return false;
     applyFrameId(builder, capture);
     bool retained = false;
@@ -856,6 +880,7 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
         retained = retainPylonPart(builder, parts.range, _sourceLayout, capture, "range", &rangeAlias) || retained;
         retained = retainPylonPart(builder, parts.disparity, _sourceLayout, capture, "disparity", &disparityAlias) || retained;
     }
+    const StereoPlan plan = planStereo(parts, profile, ace, report, intensityAlias, ace ? disparityAlias : rangeAlias);
     if (!plan.image.present && plan.range.kind == StereoRangeKind::None) return retained;
     const auto imageSourceId = pylonPartId(parts.intensity, "intensity");
     const auto rangeSourceId = pylonPartId(ace ? parts.disparity : parts.range, ace ? "disparity" : "range");

@@ -294,7 +294,8 @@ bool buildBlazeToBuilder(
     coordinate.stride = source.coordinateStride;
     coordinate.hasStride = source.reportedCoordinateStride != 0U || source.originalParts.empty();
     coordinate.pixelType = source.rangePixelType; coordinate.index = source.rangePartIndex;
-    if (source.rangeAsImage && source.rawRange.data && source.rawRange.readableBytes && !coordinate.data)
+    if (source.rangeAsImage && source.rawRange.data && source.rawRange.readableBytes
+        && source.originalParts.empty())
         coordinate = scalarPart(source.rawRange, source.rangePartIndex);
     const auto rangeOriginal = originalPart(coordinate);
     const auto intensityOriginal = originalPart(scalarPart(source.intensity, source.intensity.partIndex));

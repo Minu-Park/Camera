@@ -22,9 +22,10 @@ struct CameraStereoParts {
 /**
  * @brief Converts pylon 2D images and multipart containers into a GraphicsFrameBuilder.
  *
- * Conversion never throws on malformed device data: every part is planned at its own
- * declared extent, copied only as far as the SDK buffer reaches with the rest zero-filled,
- * and reported through the bounded rejection evidence. The caller publishes the builder.
+ * Retain original readable source components with their actual reported identity and
+ * documented layout. Exact supported views alias them; converted/calibrated outputs
+ * declare source lineage. Unsupported presentation remains original source data.
+ * The caller publishes the builder and handles its storage result.
  */
 class PylonGraphicsFrameAdapter final
 {
