@@ -636,12 +636,15 @@ bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
         inputStride += part.padding;
     if (degenerate || inputStride == 0U) inputStride = rowBytes;
     // pylon knows no stride for an image whose rows do not end at a byte.
-    const bool continuousRows = !degenerate && !part.hasStride && part.padding == 0U
-        && imageWidth * static_cast<std::size_t>(GraphicsImageValidation::storedBitsPerPixel(native.format, native.packing))
-            % 8U != 0U;
+    const auto rowBits = imageWidth
+        * static_cast<std::size_t>(GraphicsImageValidation::storedBitsPerPixel(native.format, native.packing));
+    const bool continuousRows = !degenerate && !part.hasStride && part.padding == 0U && rowBits % 8U != 0U;
+    const bool truncated = continuousRows
+        ? part.bytes < imageHeight * (rowBits / 8U) + (imageHeight * (rowBits % 8U) + 7U) / 8U
+        : imageHeight > part.bytes / inputStride;
     if (!degenerate && inputStride < rowBytes)
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::InvalidStride);
-    else if (!degenerate && !continuousRows && inputStride && imageHeight > part.bytes / inputStride)
+    else if (!degenerate && truncated)
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::TruncatedBytes);
     if (isCancelled(cancelled)) return false;
     applyFrameId(builder, capture);

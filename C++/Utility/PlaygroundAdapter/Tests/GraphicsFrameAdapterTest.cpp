@@ -463,6 +463,16 @@ static void verifyPackedFrameDelivery(const PylonGraphicsFrameAdapter& adapter)
             assert(out.stride == static_cast<int>(rowBytes));
             assert(storage.calls == 1U && storage.requestedBytes == expected.size());
             assert(std::memcmp(out.data(), expected.data(), expected.size()) == 0);
+
+            // A missing byte is reported, and the rows before it stay as they are.
+            CameraStereoPartView part;
+            part.valid = true; part.data = bytes; part.bytes = image.GetImageSize() - 1U;
+            part.width = width; part.height = height; part.pixelType = test.pylon;
+            const auto shortened = adapter.convertImageViewFrame(part, storage, 104U, &diagnostic);
+            assert(shortened && diagnostic && diagnostic->reason == PylonImageRejection::Reason::TruncatedBytes);
+            const auto& kept = shortened->images().front().payload;
+            assert(kept.width == static_cast<int>(width) && kept.height == static_cast<int>(height));
+            assert(std::memcmp(kept.data(), expected.data(), std::size_t{rowBytes} * (height - 1U)) == 0);
         }
     }
 }
