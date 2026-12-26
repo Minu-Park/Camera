@@ -375,6 +375,7 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
         Utility/PlaygroundAdapter/PackedImageRows.h
         Utility/PlaygroundAdapter/PylonAssemblyRejection.h
         Utility/PlaygroundAdapter/PylonGraphicsFrameAdapter.h
+        Utility/PlaygroundAdapter/PylonSourceComponent.h
         Utility/PlaygroundAdapter/PylonGraphicsFrameAdapter.cpp
     )
     add_library(Camera::PlaygroundAdapter ALIAS CameraPlaygroundAdapter)

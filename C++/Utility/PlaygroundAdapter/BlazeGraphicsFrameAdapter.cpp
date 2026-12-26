@@ -26,16 +26,14 @@ struct Coord3DPoint
     switch (pixelType)
     {
     case Pylon::PixelType_Mono8:
+    case Pylon::PixelType_Coord3D_C8:
     case Pylon::PixelType_Confidence8:
         return 1U;
     case Pylon::PixelType_Mono16:
+    case Pylon::PixelType_Coord3D_C16:
     case Pylon::PixelType_Confidence16:
         return 2U;
-    default:
-        try {
-            const auto bits = Pylon::BitPerPixel(pixelType);
-            return bits == 8U || bits == 16U || bits == 24U || bits == 32U ? bits / 8U : 0U;
-        } catch (...) { return 0U; }
+    default: return 0U; // not a known unsigned scalar interpretation
     }
 }
 
@@ -257,6 +255,7 @@ struct BlazeImagePlan
 bool buildBlazeToBuilder(
     const BlazeRangeSource& source,
     GraphicsFrameBuilder& builder,
+    const CameraAdapterDetail::PylonSourceLayoutScratch& scratch,
     const CameraCaptureFacts* capture,
     const std::uint64_t frameSequence,
     std::optional<PylonRangeRejection>* rejection,
@@ -267,18 +266,77 @@ bool buildBlazeToBuilder(
         if (anomalies) anomalies->add(evidence);
         recordRangeRejection(rejection, evidence);
     };
+    // The pylon container path supplies every readable component in actual
+    // order, not only the components picked by the calibrated view planner.
+    // Synthetic callers use the same selected-source descriptor contract.
+    const CameraCaptureFacts emptyCapture{};
+    const auto& facts = capture ? *capture : emptyCapture;
+    const auto scalarPart = [&](const BlazeScalarSource& scalar, const std::uint32_t ordinal) {
+        CameraStereoPartView part;
+        part.valid = scalar.data && scalar.readableBytes;
+        part.data = scalar.data; part.bytes = scalar.readableBytes;
+        part.width = scalar.width > 0 ? scalar.width : source.width;
+        part.height = scalar.height > 0 ? scalar.height : source.height;
+        part.stride = scalar.stride; part.hasStride = scalar.stride != 0U;
+        part.index = ordinal; part.pixelType = scalar.pixelType;
+        return part;
+    };
+    const auto originalPart = [&](CameraStereoPartView fallback) {
+        for (const auto& original : source.originalParts)
+            if (original.index == fallback.index) return original;
+        return fallback;
+    };
+    CameraStereoPartView coordinate;
+    coordinate.valid = source.coordinates && source.coordinateReadableBytes;
+    coordinate.data = source.coordinates; coordinate.bytes = source.coordinateReadableBytes;
+    coordinate.width = source.width > 0 ? source.width : 0U;
+    coordinate.height = source.height > 0 ? source.height : 0U;
+    coordinate.stride = source.coordinateStride;
+    coordinate.hasStride = source.reportedCoordinateStride != 0U || source.originalParts.empty();
+    coordinate.pixelType = source.rangePixelType; coordinate.index = source.rangePartIndex;
+    if (source.rangeAsImage && source.rawRange.data && source.rawRange.readableBytes
+        && source.originalParts.empty())
+        coordinate = scalarPart(source.rawRange, source.rangePartIndex);
+    const auto rangeOriginal = originalPart(coordinate);
+    const auto intensityOriginal = originalPart(scalarPart(source.intensity, source.intensity.partIndex));
+    const auto confidenceOriginal = originalPart(scalarPart(source.confidence, source.confidence.partIndex));
+    const auto rangeSourceId = CameraAdapterDetail::pylonPartId(rangeOriginal, "range");
+    const auto intensitySourceId = CameraAdapterDetail::pylonPartId(intensityOriginal, "intensity");
+    const auto confidenceSourceId = CameraAdapterDetail::pylonPartId(confidenceOriginal, "confidence");
+    bool retained = false;
+    bool rangeAlias = false, intensityAlias = false, confidenceAlias = false;
+    if (!source.originalParts.empty()) {
+        for (const auto& part : source.originalParts) {
+            bool exactImageView = false;
+            retained = CameraAdapterDetail::retainPylonPart(builder, part, scratch, facts, "component", &exactImageView) || retained;
+            if (rangeOriginal.valid && part.index == rangeOriginal.index) rangeAlias = exactImageView;
+            if (intensityOriginal.valid && part.index == intensityOriginal.index) intensityAlias = exactImageView;
+            if (confidenceOriginal.valid && part.index == confidenceOriginal.index) confidenceAlias = exactImageView;
+        }
+    } else {
+        retained = CameraAdapterDetail::retainPylonPart(builder, rangeOriginal, scratch, facts, "range", &rangeAlias) || retained;
+        retained = CameraAdapterDetail::retainPylonPart(builder, intensityOriginal, scratch, facts, "intensity", &intensityAlias) || retained;
+        retained = CameraAdapterDetail::retainPylonPart(builder, confidenceOriginal, scratch, facts, "confidence", &confidenceAlias) || retained;
+    }
     const bool hasRange = source.coordinates && source.coordinateReadableBytes != 0U && !source.rangeAsImage;
-    const bool rawRangeImage = source.rangeAsImage && source.rawRange.data && source.rawRange.readableBytes;
-    const bool intensityPresent = source.hasIntensity && source.intensity.data && source.intensity.readableBytes;
-    const bool confidencePresent = source.hasConfidence && source.confidence.data && source.confidence.readableBytes;
+    const bool rawRangeImage = source.rangeAsImage && source.rawRange.data && source.rawRange.readableBytes
+        && bytesPerPixel(source.rawRange.pixelType);
+    const bool intensityPresent = source.hasIntensity && source.intensity.data && source.intensity.readableBytes
+        && bytesPerPixel(source.intensity.pixelType);
+    const bool confidencePresent = source.hasConfidence && source.confidence.data && source.confidence.readableBytes
+        && bytesPerPixel(source.confidence.pixelType);
     const auto intensityPartIndex = source.intensity.partIndex == (std::numeric_limits<std::uint32_t>::max)()
         ? 1U : source.intensity.partIndex;
     const auto confidencePartIndex = source.confidence.partIndex == (std::numeric_limits<std::uint32_t>::max)()
         ? 2U : source.confidence.partIndex;
     if (source.hasIntensity && !intensityPresent)
-        record(rangeEvidence(source, frameSequence, PylonRangeRejection::Reason::MissingData), intensityPartIndex);
+        record(rangeEvidence(source, frameSequence, source.intensity.data && source.intensity.readableBytes
+            ? PylonRangeRejection::Reason::UnsupportedFormat : PylonRangeRejection::Reason::MissingData), intensityPartIndex);
     if (source.hasConfidence && !confidencePresent)
-        record(rangeEvidence(source, frameSequence, PylonRangeRejection::Reason::MissingData), confidencePartIndex);
+        record(rangeEvidence(source, frameSequence, source.confidence.data && source.confidence.readableBytes
+            ? PylonRangeRejection::Reason::UnsupportedFormat : PylonRangeRejection::Reason::MissingData), confidencePartIndex);
+    if (source.rangeAsImage && source.rawRange.data && source.rawRange.readableBytes && !rawRangeImage)
+        record(rangeEvidence(source, frameSequence, PylonRangeRejection::Reason::UnsupportedFormat));
     const auto sameExtent = [&](const BlazeScalarSource& scalar) {
         return (scalar.width <= 0 || scalar.width == source.width)
             && (scalar.height <= 0 || scalar.height == source.height);
@@ -290,7 +348,7 @@ bool buildBlazeToBuilder(
     {
         record(rangeEvidence(source, frameSequence,
             source.coordinates ? PylonRangeRejection::Reason::MissingRange : PylonRangeRejection::Reason::MissingData));
-        return false;
+        return retained;
     }
     const auto minimumRowBytes = source.width > 0
         && static_cast<std::uint64_t>(source.width)
@@ -385,39 +443,34 @@ bool buildBlazeToBuilder(
     if (rawRangeImage) addBytes(rawRangeLayout);
     if (hasRange) requestedBytes += count * rangeBytesPerSample;
 
-    const auto canPlaceScalarDirect = [](const BlazeScalarSource& scalar, const BlazeImagePlan& plan) noexcept {
-        constexpr std::size_t kMaxInt = static_cast<std::size_t>((std::numeric_limits<int>::max)());
-        return plan.present && scalar.data != nullptr && scalar.readableBytes != 0U
-            && scalar.stride >= plan.rowBytes && scalar.stride <= kMaxInt
-            && static_cast<std::size_t>(plan.height)
-                   <= (std::numeric_limits<std::size_t>::max)() / scalar.stride;
-    };
     auto addScalarImage = [&](const BlazeScalarSource& scalar, const BlazeImagePlan& plan,
-                              const char* id, const char* label) {
-        auto image = [&]() {
-            if (canPlaceScalarDirect(scalar, plan)) {
-                const std::size_t extent = scalar.stride * static_cast<std::size_t>(plan.height);
-                GraphicsImageSource imgSource{
-                    scalar.data, plan.width, plan.height, plan.format,
-                    static_cast<int>(scalar.stride), (std::min)(scalar.readableBytes, extent),
-                    GraphicsImageConversion::Copy, 0U};
-                return builder.addImage(id, imgSource, label, "primary");
-            }
-            return builder.addImage(id, plan.width, plan.height, plan.format, label, "primary");
-        }();
-        image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(plan.format);
+                              const CameraStereoPartView& original, const std::string_view sourceId,
+                              const bool exactImageView, const char* id, const char* label) {
+        const bool alias = original.width == static_cast<std::size_t>(plan.width)
+            && original.height == static_cast<std::size_t>(plan.height)
+            && exactImageView;
+        auto image = alias ? builder.addSourceImageView(id, sourceId, 0U, label, "primary")
+            : builder.addImage(id, plan.width, plan.height, plan.format, label, "primary");
+        if (!alias) image.descriptor().derivedFromSources.push_back({std::string(sourceId), 0U});
+        image->bitsPerPixel = GraphicsImageValidation::storedBitsPerPixel(image->pixelFormat, image->packing);
         image->sourceFormat = static_cast<int>(scalar.pixelType);
         image->frameSequence = frameSequence;
         if (capture) CameraAdapterDetail::applyCapture(image.capture(), *capture);
         return image;
     };
     std::optional<GraphicsFrameBuilder::Image> intensityHandle, confidenceHandle, rawHandle;
-    if (intensityPresent) intensityHandle = addScalarImage(source.intensity, intensityLayout, "image", "Intensity");
-    if (confidenceImage) confidenceHandle = addScalarImage(source.confidence, confidenceLayout, "confidence", "Confidence");
-    if (rawRangeImage) rawHandle = addScalarImage(source.rawRange, rawRangeLayout, "range-raw", "Range");
+    if (intensityPresent) intensityHandle = addScalarImage(source.intensity, intensityLayout, intensityOriginal,
+        intensitySourceId, intensityAlias, "image", "Intensity");
+    if (confidenceImage) confidenceHandle = addScalarImage(source.confidence, confidenceLayout, confidenceOriginal,
+        confidenceSourceId, confidenceAlias, "confidence", "Confidence");
+    if (rawRangeImage) rawHandle = addScalarImage(source.rawRange, rawRangeLayout, rangeOriginal,
+        rangeSourceId, rangeAlias, "range-raw", "Range");
     std::optional<GraphicsFrameBuilder::Range> rangeHandle;
     if (hasRange) {
         rangeHandle = builder.addRange("range", source.width, source.height, channels, "Range", "primary");
+        rangeHandle->descriptor().derivedFromSources.push_back({rangeSourceId, 0U});
+        if (includeIntensity) rangeHandle->descriptor().derivedFromSources.push_back({intensitySourceId, 0U});
+        if (includeConfidence) rangeHandle->descriptor().derivedFromSources.push_back({confidenceSourceId, 0U});
         if (capture) CameraAdapterDetail::applyCapture(rangeHandle->capture(), *capture);
     }
     bool storageFailed = false;
@@ -430,7 +483,7 @@ bool buildBlazeToBuilder(
     const auto fillScalarImage = [&](const BlazeScalarSource& scalar, const BlazeImagePlan& plan,
                                      std::optional<GraphicsFrameBuilder::Image>& handle) {
         if (!handle) return;
-        if (!canPlaceScalarDirect(scalar, plan)) {
+        if (handle->descriptor().sampleAliases.empty()) {
             std::uint8_t* const destination = handle->data();
             if (!destination) { recordStorage(); return; }
             CameraAdapterDetail::copyPackedRows(destination, plan.rowBytes,
@@ -527,7 +580,7 @@ bool BlazeGraphicsFrameAdapter::convertSourceToBuilder(
     std::optional<PylonRangeRejection>* rejection,
     PylonFrameAnomalies* anomalies) const
 {
-    return buildBlazeToBuilder(source, builder, capture, frameSequence, rejection, anomalies);
+    return buildBlazeToBuilder(source, builder, _sourceLayout, capture, frameSequence, rejection, anomalies);
 }
 
 std::optional<GraphicsFrame> BlazeGraphicsFrameAdapter::convertSource(
@@ -560,9 +613,12 @@ bool BlazeGraphicsFrameAdapter::convertGraphicsFrameToBuilder(
         std::uint32_t intensityIndex = (std::numeric_limits<std::uint32_t>::max)();
         std::uint32_t confidenceIndex = (std::numeric_limits<std::uint32_t>::max)();
     } parts;
+    std::vector<CameraStereoPartView> originalParts;
     for (std::size_t i = 0; i < container.GetDataComponentCount(); ++i) {
         auto part = container.GetDataComponent(i);
         if (!part.IsValid()) continue;
+        auto original = CameraAdapterDetail::pylonPartView(part, static_cast<std::uint32_t>(i));
+        if (original.data && original.bytes) originalParts.push_back(original);
         switch (part.GetComponentType()) {
         case Pylon::ComponentType_Range: if (!parts.range.IsValid()) { parts.range = part; parts.rangeIndex = static_cast<std::uint32_t>(i); } break;
         case Pylon::ComponentType_Intensity: if (!parts.intensity.IsValid()) { parts.intensity = part; parts.intensityIndex = static_cast<std::uint32_t>(i); } break;
@@ -577,12 +633,18 @@ bool BlazeGraphicsFrameAdapter::convertGraphicsFrameToBuilder(
     const auto& reference = hasData(range) ? range : hasData(parts.intensity) ? parts.intensity : parts.confidence;
     if (!hasData(reference)) {
         recordRangeRejection(rejection, rangeEvidence({}, frameSequence, PylonRangeRejection::Reason::MissingRange));
-        return false;
+        bool retained = false;
+        const CameraCaptureFacts emptyCapture{};
+        for (const auto& original : originalParts)
+            retained = CameraAdapterDetail::retainPylonPart(builder, original, _sourceLayout,
+                capture ? *capture : emptyCapture, "component") || retained;
+        return retained;
     }
     auto width = static_cast<std::size_t>(reference.GetWidth());
     auto height = static_cast<std::size_t>(reference.GetHeight());
     const auto intMax = static_cast<std::size_t>((std::numeric_limits<int>::max)());
     BlazeRangeSource source;
+    source.originalParts = std::move(originalParts);
     source.rangePartIndex = parts.rangeIndex;
     const bool degenerate = !width || !height || width > intMax || height > intMax;
     if (degenerate) {
@@ -624,5 +686,5 @@ bool BlazeGraphicsFrameAdapter::convertGraphicsFrameToBuilder(
     if (const auto confidence = scalarComponentSource(parts.confidence, width, height)) {
         source.confidence = *confidence; source.confidence.partIndex = parts.confidenceIndex; source.hasConfidence = true;
     }
-    return buildBlazeToBuilder(source, builder, capture, frameSequence, rejection, anomalies);
+    return buildBlazeToBuilder(source, builder, _sourceLayout, capture, frameSequence, rejection, anomalies);
 }
