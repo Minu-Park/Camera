@@ -139,6 +139,7 @@ inline void describePylonSourceLayout(GraphicsSampleComponentLayout& layout,
     layout.extent.reset();
     layout.standardLayoutFormat = standardPylonLayout(source.pixelType);
     layout.source.componentType = source.componentType;
+    layout.source.sourceId = source.sourceId;
     if (source.width && source.height)
         layout.extent = GraphicsSampleExtent{source.width, source.height};
     layout.parts.resize(1U);
@@ -148,6 +149,9 @@ inline void describePylonSourceLayout(GraphicsSampleComponentLayout& layout,
     part.source.reportedWidth = source.width;
     part.source.reportedHeight = source.height;
     if (source.paddingReported || source.padding) part.source.reportedXPadding = source.padding;
+    part.source.reportedXOffset = source.offsetX;
+    part.source.reportedYOffset = source.offsetY;
+    part.source.reportedYPadding = source.paddingY;
     if (source.index != (std::numeric_limits<std::uint32_t>::max)())
         part.source.partId = source.index;
 
@@ -269,6 +273,14 @@ inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampl
     view.pixelType = original.GetPixelType(); view.padding = original.GetPaddingX();
     view.hasStride = original.GetStride(view.stride); view.paddingReported = true;
     view.componentType = static_cast<std::uint32_t>(original.GetComponentType());
+    // CPylonDataComponent::GetSourceId returns zero when the device does
+    // not supply source IDs. No availability flag distinguishes that
+    // sentinel from an ID zero; do not invent a report in that case.
+    if (const auto sourceId = original.GetSourceId(); sourceId != 0U)
+        view.sourceId = sourceId;
+    view.offsetX = original.GetOffsetX();
+    view.offsetY = original.GetOffsetY();
+    view.paddingY = original.GetPaddingY();
     return view;
 }
 

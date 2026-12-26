@@ -206,7 +206,7 @@ struct NativeFormat
  */
 void copyContinuousRows(std::uint8_t* const destination, const std::size_t destinationStride,
                         const std::size_t width, const std::size_t height, const NativeFormat& native,
-                        const void* const source, const std::size_t sourceBytes) noexcept
+                        const void* const source, const std::size_t sourceBytes, const bool bottomUp) noexcept
 {
     const auto* const input = static_cast<const std::uint8_t*>(source);
     const auto at = [=](const std::size_t index) { return index < sourceBytes ? unsigned{input[index]} : 0U; };
@@ -214,7 +214,7 @@ void copyContinuousRows(std::uint8_t* const destination, const std::size_t desti
         GraphicsImageValidation::storedBitsPerPixel(native.format, native.packing));
     const auto rowBytes = (rowBits + 7U) / 8U;
     for (std::size_t y = 0; y < height; ++y) {
-        auto* const row = destination + y * destinationStride;
+        auto* const row = destination + (bottomUp ? height - 1U - y : y) * destinationStride;
         const auto firstBit = y * rowBits;
         auto from = firstBit / 8U;
         if (native.packing == GraphicsImagePacking::PackedPairs && firstBit % 24U != 0U) {
@@ -666,12 +666,13 @@ bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
             PylonImageRejection::Conversion::Copy, rowBytes, rowBytes, rowBytes * imageHeight);
         return false;
     }
+    const bool bottomUp = part.orientation == Pylon::ImageOrientation_BottomUp;
     if (continuousRows)
         copyContinuousRows(destination, static_cast<std::size_t>(image->stride), imageWidth, imageHeight,
-                           native, part.data, part.bytes);
+                           native, part.data, part.bytes, bottomUp);
     else
         CameraAdapterDetail::copyPackedRows(destination, static_cast<std::size_t>(image->stride),
-            imageHeight, part.data, part.bytes, inputStride);
+            imageHeight, part.data, part.bytes, inputStride, bottomUp);
     return !isCancelled(cancelled);
 }
 
@@ -767,6 +768,7 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
         convertedFormat, GraphicsImagePacking::Packed, static_cast<int>(image.GetWidth()));
     Pylon::CImageFormatConverter converter;
     converter.OutputPixelFormat = Pylon::PixelType_BGR8packed;
+    converter.OutputOrientation = Pylon::OutputOrientation_TopDown;
     std::size_t conversionSize = 0U;
     try {
         conversionSize = converter.GetBufferSizeForConversion(sourceType, image.GetWidth(), image.GetHeight());
