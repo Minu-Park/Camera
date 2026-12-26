@@ -16,7 +16,7 @@ Camera is a C++17 acquisition library for Basler cameras supported by the pylon 
 - A Basler pylon SDK supported by the target operating system. On macOS this is the SDK framework installed at `/Library/Frameworks/pylon.framework`; pylon Viewer's embedded framework is a runtime-only bundle and is not an SDK. The SDK and Viewer must come from the same pylon release so staged libraries match the build headers.
 - `PYLON_ROOT`, `PYLON_DEV_DIR`, or `pylon_DIR` when CMake cannot discover pylon automatically. On macOS every explicit hint (`pylon_cmake`, `pylon_ROOT`, `pylon_DIR`, `PYLON_ROOT`, `PYLON_DIR`, from CMake or the environment) must resolve to a framework with both `Headers/` and `pylon-targets.cmake`; an unresolved hint is a configure error that names the path instead of falling back to another install, and hints that disagree fail configuration.
 - The matching supplementary package and runtime producer for supported stereo 3D devices.
-- An installed Playground Plugin SDK and the Qt version it names, only when the Playground device plugin is built. Plugin code itself includes no Qt and links no Qt Widgets, `Playground::UI` (DesignSystem) library or OpenGL dependency.
+- An installed Playground Plugin SDK, only when the Playground device plugin is built. The SDK is source-only and does not require a Qt kit. Plugin code itself includes no Qt and links no Qt Widgets, `Playground::UI` (DesignSystem) library or OpenGL dependency.
 
 ## Integration
 
@@ -131,13 +131,14 @@ Build the core against the installed SDK on every supported platform. Stereo dec
 ## Installed consumer SDK plugin build
 
 Build the plugin project using this repository, an installed Plugin
-SDK, the matching Qt kit and its vendor SDK. No Playground checkout
-or consumer source tree is needed. The plugin switch enables its
+SDK and the pylon SDK. No Playground checkout, consumer source tree or Qt
+kit is needed for this plugin build. Separate vendor tools may have their
+own requirements. The plugin switch enables its
 adapter and vendor SDK implementation; no widget or theme installation
 is pulled into the package.
 
 ```sh
-cmake -S C++ -B build/plugin -DCMAKE_PREFIX_PATH="<PluginSDK>;<Qt-prefix>" -DCMAKE_CONFIGURATION_TYPES=Release -DCMAKE_BUILD_TYPE=Release -DCAMERA_BUILD_PLAYGROUND_PLUGIN=ON -DCAMERA_BUILD_TESTS=ON
+cmake -S C++ -B build/plugin -DCMAKE_PREFIX_PATH="<PluginSDK>" -DCMAKE_CONFIGURATION_TYPES=Release -DCMAKE_BUILD_TYPE=Release -DCAMERA_BUILD_PLAYGROUND_PLUGIN=ON -DCAMERA_BUILD_TESTS=ON
 cmake --build build/plugin --config Release --parallel 4
 ctest --test-dir build/plugin -C Release --output-on-failure
 cmake --build build/plugin --config Release --target CameraPluginPackage
