@@ -822,6 +822,95 @@ static void verifyCanonicalImageSources(const PylonGraphicsFrameAdapter& adapter
     std::puts("Camera canonical normal source cases: padding/reserve, PFNC dense/repacked, word/CFA/GigE, YUV derived, signed raw, RGB8 planar, retained descriptor/nested visit: PASS");
 }
 
+static void verifyBottomUpSourceRows(const PylonGraphicsFrameAdapter& adapter)
+{
+    GraphicsLocalFrameContextSource storage;
+    // Raw memory starts at the last logical row for BottomUp. A top-down
+    // source with the same logical values is still an exact source alias.
+    for (const auto orientation : {Pylon::ImageOrientation_TopDown, Pylon::ImageOrientation_BottomUp}) {
+        auto source = Pylon::CPylonImage::Create(Pylon::PixelType_Mono8, 3U, 2U, 2U, orientation);
+        const std::uint8_t top[] = {11U, 12U, 13U, 0xa1U, 0xa2U};
+        const std::uint8_t bottom[] = {31U, 32U, 33U, 0xb1U, 0xb2U};
+        const bool reversed = orientation == Pylon::ImageOrientation_BottomUp;
+        std::uint8_t raw[10];
+        std::memcpy(raw, reversed ? bottom : top, 5U);
+        std::memcpy(raw + 5U, reversed ? top : bottom, 5U);
+        assert(source.GetImageSize() == sizeof(raw));
+        std::memcpy(source.GetBuffer(), raw, sizeof(raw));
+        const auto frame = adapter.convertGraphicsImageFrame(source, {}, storage, 1110U);
+        assert(frame && frame->sourceComponents().size() == 1U && frame->images().size() == 1U);
+        const auto& original = frame->sourceComponents().front();
+        const auto& view = frame->images().front();
+        assert(original.payload.partBytes[0].size() == sizeof(raw));
+        assert(std::memcmp(original.payload.partBytes[0].data(), raw, sizeof(raw)) == 0);
+        const auto* fact = original.descriptor.capture.attributes.find("Basler.pylon.ImageOrientation");
+        assert(fact && fact->integer == static_cast<int>(orientation));
+        assert(view.payload.width == 3 && view.payload.height == 2);
+        assert(std::memcmp(view.payload.data(), top, 3U) == 0);
+        assert(std::memcmp(view.payload.data() + view.payload.stride, bottom, 3U) == 0);
+        if (reversed) {
+            assert(view.payload.data() != original.payload.partBytes[0].data());
+            assert(view.descriptor.sampleAliases.empty() && view.descriptor.derivedFromSources.size() == 1U);
+        } else {
+            assert(view.payload.data() == original.payload.partBytes[0].data());
+            assert(view.descriptor.sampleAliases.size() == 1U);
+        }
+        assert(std::memcmp(source.GetBuffer(), raw, sizeof(raw)) == 0);
+    }
+    // The 3x2 twelve-bit source packs the second row across a byte boundary.
+    // Repacking that memory to byte-strided rows must also normalize orientation.
+    auto packed = Pylon::CPylonImage::Create(Pylon::PixelType_Mono12p, 3U, 2U, 0U, Pylon::ImageOrientation_BottomUp);
+    std::size_t packedStride = 0U;
+    assert(!packed.GetStride(packedStride));
+    const unsigned memoryCodes[] = {0x456U, 0x589U, 0x6abU, 0x123U, 0x234U, 0x345U};
+    std::uint8_t rawPacked[9]{};
+    for (std::size_t i = 0; i < 6U; ++i)
+        for (unsigned bit = 0; bit < 12U; ++bit)
+            if ((memoryCodes[i] & (1U << bit)) != 0U)
+                rawPacked[(i * 12U + bit) / 8U] |= static_cast<std::uint8_t>(1U << ((i * 12U + bit) % 8U));
+    assert(packed.GetImageSize() == sizeof(rawPacked));
+    std::memcpy(packed.GetBuffer(), rawPacked, sizeof(rawPacked));
+    const auto packedFrame = adapter.convertGraphicsImageFrame(packed, {}, storage, 1111U);
+    assert(packedFrame && packedFrame->hasImage() && packedFrame->sourceComponents().size() == 1U);
+    const auto& packedOriginal = packedFrame->sourceComponents().front().payload;
+    const auto& packedView = packedFrame->images().front();
+    assert(packedOriginal.layout.parts[0].raster
+        && packedOriginal.layout.parts[0].raster->boundary == GraphicsSampleRowBoundary::ImageContinuous);
+    assert(packedOriginal.partBytes[0].size() == sizeof(rawPacked));
+    assert(std::memcmp(packedOriginal.partBytes[0].data(), rawPacked, sizeof(rawPacked)) == 0);
+    assert(packedView.payload.pixelFormat == GraphicsImagePixelFormat::Mono12
+        && packedView.payload.packing == GraphicsImagePacking::Packed && packedView.payload.stride == 5);
+    for (unsigned row = 0; row < 2U; ++row)
+        for (unsigned x = 0; x < 3U; ++x) {
+            const auto* input = packedView.payload.data() + row * packedView.payload.stride;
+            unsigned value = 0U;
+            for (unsigned bit = 0; bit < 12U; ++bit)
+                if ((input[(x * 12U + bit) / 8U] & (1U << ((x * 12U + bit) % 8U))) != 0U)
+                    value |= 1U << bit;
+            assert(value == memoryCodes[(1U - row) * 3U + x]);
+        }
+    assert(packedView.descriptor.derivedFromSources.size() == 1U && packedView.descriptor.sampleAliases.empty());
+    assert(std::memcmp(packed.GetBuffer(), rawPacked, sizeof(rawPacked)) == 0);
+    // The existing real pylon planar-to-BGR converter owns its output
+    // orientation; preserve all three exact source planes.
+    auto planar = Pylon::CPylonImage::Create(Pylon::PixelType_RGB8planar, 2U, 2U, 0U, Pylon::ImageOrientation_BottomUp);
+    const std::uint8_t rgb[] = {31,32,11,12, 51,52,21,22, 71,72,41,42};
+    const std::uint8_t expected[] = {41,21,11, 42,22,12, 71,51,31, 72,52,32};
+    assert(planar.GetImageSize() == sizeof(rgb));
+    std::memcpy(planar.GetBuffer(), rgb, sizeof(rgb));
+    const auto planarFrame = adapter.convertGraphicsImageFrame(planar, {}, storage, 1112U);
+    assert(planarFrame && planarFrame->hasImage() && planarFrame->sourceComponents().size() == 1U);
+    const auto& planarSource = planarFrame->sourceComponents().front().payload;
+    const auto& planarView = planarFrame->images().front().payload;
+    assert(planarSource.partBytes.size() == 3U);
+    for (std::size_t plane = 0U; plane < 3U; ++plane)
+        assert(planarSource.partBytes[plane].size() == 4U && std::memcmp(planarSource.partBytes[plane].data(), rgb + 4U * plane, 4U) == 0);
+    assert(planarView.pixelFormat == GraphicsImagePixelFormat::BGR24 && planarView.stride == 6);
+    assert(std::memcmp(planarView.data(), expected, sizeof(expected)) == 0);
+    assert(std::memcmp(planar.GetBuffer(), rgb, sizeof(rgb)) == 0);
+    std::puts("Camera ordinary top-down / bottom-up padded, continuous packed and planar rows: PASS");
+}
+
 static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& adapter)
 {
     const float xyz[] = {1,2,3, 4,5,6, 7,8,9, 10,11,12};
@@ -837,16 +926,24 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
         value.componentType = componentType; value.paddingReported = true;
         return value;
     };
-    const auto xyzPart = part(xyz, sizeof(xyz), Pylon::PixelType_Coord3D_ABC32f, 24U, 0U, Pylon::ComponentType_Range);
-    const auto intensityPart = part(intensity, sizeof(intensity), Pylon::PixelType_Mono16, 4U, 1U, Pylon::ComponentType_Intensity);
-    const auto confidencePart = part(confidence, sizeof(confidence), Pylon::PixelType_Confidence16, 4U, 2U, Pylon::ComponentType_Confidence);
+    auto xyzPart = part(xyz, sizeof(xyz), Pylon::PixelType_Coord3D_ABC32f, 24U, 0U, Pylon::ComponentType_Range);
+    auto intensityPart = part(intensity, sizeof(intensity), Pylon::PixelType_Mono16, 4U, 1U, Pylon::ComponentType_Intensity);
+    auto confidencePart = part(confidence, sizeof(confidence), Pylon::PixelType_Confidence16, 4U, 2U, Pylon::ComponentType_Confidence);
     const auto disparityPart = part(disparity, sizeof(disparity), Pylon::PixelType_Coord3D_C16, 4U, 3U, Pylon::ComponentType_Disparity);
+    xyzPart.sourceId = 0x100000003ULL; xyzPart.offsetX = 0U; xyzPart.offsetY = 20U; xyzPart.paddingY = 0U;
+    intensityPart.sourceId = 7U; intensityPart.offsetX = 15U; intensityPart.offsetY = 0U; intensityPart.paddingY = 0U;
+    confidencePart.sourceId = 0U; // Availability is explicit in this normal synthetic report.
+    // Disparity supplies none of these optional reports.
     GraphicsLocalFrameContextSource storage;
     const auto verifyOriginal = [](const GraphicsFrame& frame, const CameraStereoPartView& expected) {
         const auto id = "source-part-" + std::to_string(expected.index);
         for (const auto& original : frame.sourceComponents()) {
             if (original.descriptor.id != id) continue;
             assert(original.payload.layout.source.componentType == expected.componentType);
+            assert(original.payload.layout.source.sourceId == expected.sourceId);
+            assert(original.payload.layout.parts[0].source.reportedXOffset == expected.offsetX);
+            assert(original.payload.layout.parts[0].source.reportedYOffset == expected.offsetY);
+            assert(original.payload.layout.parts[0].source.reportedYPadding == expected.paddingY);
             assert(original.payload.layout.parts[0].source.partId == expected.index);
             assert(original.payload.layout.format->code == static_cast<std::uint32_t>(expected.pixelType));
             assert(original.payload.partBytes[0].size() == expected.bytes);
@@ -871,6 +968,24 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     const auto& range = stereo->ranges().front();
     assert(range.payload.lengthUnit == GraphicsLengthUnit::Millimeter);
     assert(range.payload.xValues[1] == 4.0F && range.payload.yValues[1] == 5.0F && range.payload.zValues[1] == 6.0F);
+    {
+        // End-of-image Y padding is retained only as raw source bytes.
+        // The typed intensity remains two rows of actual measured values.
+        const std::uint16_t paddedIntensity[] = {100U, 200U, 300U, 400U, 0xbeefU};
+        auto padded = intensityPart;
+        padded.data = paddedIntensity; padded.bytes = sizeof(paddedIntensity); padded.paddingY = 2U;
+        auto input = stereoParts;
+        input.intensity = padded;
+        input.originals = {xyzPart, padded, confidencePart};
+        const auto delivered = adapter.convertStereoParts(input, profile, storage, 1113U);
+        assert(delivered && delivered->hasImage() && delivered->hasRangeFrame());
+        const auto* source = verifyOriginal(*delivered, padded);
+        const auto& image = delivered->images().front();
+        assert(image.payload.height == 2 && image.payload.stride == 4 && image.payload.pixels.size() == sizeof(intensity));
+        assert(image.payload.data() != source && image.descriptor.derivedFromSources.size() == 1U);
+        assert(std::memcmp(image.payload.data(), intensity, sizeof(intensity)) == 0);
+        assert(delivered->firstRange()->payload.intensity[3] == 400.0F);
+    }
     assert(range.payload.intensity[1] == 200.0F);
     assert(range.descriptor.derivedFromSources.size() == 2U);
 
@@ -1002,8 +1117,13 @@ static void measureCanonicalWarmNormalAllocations(const PylonGraphicsFrameAdapte
 int main(int argc, char** argv)
 {
     Pylon::PylonAutoInitTerm autoInit;
+    if (argc == 2 && std::strcmp(argv[1], "--source-bottom-up") == 0) {
+        verifyBottomUpSourceRows(PylonGraphicsFrameAdapter{});
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--source-layout") == 0) {
         verifyCanonicalImageSources(PylonGraphicsFrameAdapter{});
+        verifyBottomUpSourceRows(PylonGraphicsFrameAdapter{});
         return 0;
     }
 
@@ -1031,6 +1151,10 @@ int main(int argc, char** argv)
     bytes[stride + 1U] = 4U;
 
     PylonGraphicsFrameAdapter adapter;
+    verifyCanonicalImageSources(adapter);
+    verifyBottomUpSourceRows(adapter);
+    verifyCanonicalMultipartSources(adapter);
+    measureCanonicalWarmNormalAllocations(adapter);
     verifyBayer8FrameDelivery(adapter);
     verifyWordAlignedBayerFrameDelivery(adapter);
     verifyYuv422FrameDelivery(adapter);

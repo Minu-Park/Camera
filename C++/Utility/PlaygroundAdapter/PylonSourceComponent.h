@@ -24,6 +24,7 @@ struct CameraStereoPartView
     bool valid = false, hasStride = false;
     std::optional<Pylon::EImageOrientation> orientation;
     std::optional<std::uint64_t> componentType;
+    std::optional<std::uint64_t> sourceId, offsetX, offsetY, paddingY;
     bool paddingReported = false;
     bool IsValid() const noexcept { return valid; }
     const void* GetData() const noexcept { return data; }
