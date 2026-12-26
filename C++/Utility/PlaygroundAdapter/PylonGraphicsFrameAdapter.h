@@ -19,6 +19,7 @@ struct CameraStereoPartView
     Pylon::EPixelType pixelType = Pylon::PixelType_Undefined;
     std::uint32_t index = (std::numeric_limits<std::uint32_t>::max)();
     bool valid = false, hasStride = false;
+    std::optional<Pylon::EImageOrientation> orientation;
     bool IsValid() const noexcept { return valid; }
     const void* GetData() const noexcept { return data; }
     std::size_t GetDataSize() const noexcept { return bytes; }

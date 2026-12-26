@@ -345,7 +345,7 @@ static void verifyYuv422FrameDelivery(const PylonGraphicsFrameAdapter& adapter)
     using Format = GraphicsImagePixelFormat;
     for (const bool uyvy : {false, true}) {
         const auto type = uyvy ? Pylon::PixelType_YUV422packed : Pylon::PixelType_YUV422_YUYV_Packed;
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(type));
+        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(type));
         for (const unsigned width : {2U, 3U}) {
             auto image = Pylon::CPylonImage::Create(type, width, 2U, 4U);
             std::size_t stride = 0U;
@@ -577,9 +577,176 @@ static void verifyCompanionRows(const PylonGraphicsFrameAdapter& pylon)
     }
 }
 
-int main()
+// Only ordinary valid SDK images. This path can run independently of the
+// legacy anomaly/allocator diagnostic cases while the canonical cutover is staged.
+static void verifyCanonicalImageSources(const PylonGraphicsFrameAdapter& adapter)
+{
+    auto mono = Pylon::CPylonImage::Create(Pylon::PixelType_Mono8, 4U, 2U, 2U);
+    const std::uint8_t raw[] = {1, 2, 3, 4, 0xab, 0xcd, 5, 6, 7, 8, 0xef, 0x12};
+    assert(mono.GetImageSize() == sizeof(raw));
+    std::memcpy(mono.GetBuffer(), raw, sizeof(raw));
+    TrackedContextSource storage(GraphicsFrameContext::local());
+    auto frame = adapter.convertGraphicsImageFrame(mono, {}, storage, 1001U);
+    assert(frame && frame->sourceComponents().size() == 1U && frame->images().size() == 1U);
+    const auto& source = frame->sourceComponents().front();
+    const auto& image = frame->images().front();
+    assert(source.payload.layout.format && source.payload.layout.format->authority == GraphicsFormatAuthority::Vendor);
+    assert(source.payload.layout.format->vendorAuthority == "Basler.pylon.EPixelType");
+    assert(source.payload.layout.format->code == static_cast<std::uint32_t>(Pylon::PixelType_Mono8));
+    assert(source.payload.layout.standardLayoutFormat
+        && source.payload.layout.standardLayoutFormat->authority == GraphicsFormatAuthority::Pfnc
+        && source.payload.layout.standardLayoutFormat->code == 0x01080001U);
+    assert(source.payload.layout.parts[0].raster->rowStrideBits == 48U);
+    assert(source.payload.partBytes[0].size() == sizeof(raw));
+    assert(std::memcmp(source.payload.partBytes[0].data(), raw, sizeof(raw)) == 0);
+    assert(image.payload.stride == 6 && image.payload.frameSequence == 1001U);
+    assert(image.payload.pixels.data() == source.payload.partBytes[0].data());
+    assert(image.descriptor.sampleAliases.size() == 1U);
+    assert(storage.calls == 1U && storage.requestedBytes == sizeof(raw));
+    std::memset(mono.GetBuffer(), 0, sizeof(raw));
+    assert(std::memcmp(source.payload.partBytes[0].data(), raw, sizeof(raw)) == 0);
+
+    // Actual existing reserved GE storage: the pylon image views it, never
+    // owns a separate buffer, and the typed alias and original point to it.
+    {
+        GraphicsLocalFrameContextSource owned;
+        GraphicsFrameBuilder builder(owned);
+        auto* bytes = builder.reserve(sizeof(raw));
+        assert(bytes);
+        std::memcpy(bytes, raw, sizeof(raw));
+        Pylon::CPylonImage attached;
+        attached.AttachUserBuffer(bytes, sizeof(raw), Pylon::PixelType_Mono8, 4U, 2U, 2U);
+        assert(adapter.convertGraphicsImageToBuilder(attached, builder, {}, 1002U));
+        const auto published = builder.publish();
+        assert(published && published.value().sourceComponents().size() == 1U);
+        assert(published.value().sourceComponents().front().payload.partBytes[0].data() == bytes);
+        assert(published.value().images().front().payload.pixels.data() == bytes);
+        assert(std::memcmp(bytes, raw, sizeof(raw)) == 0);
+    }
+
+    // Dense PFNC packed rows stay in place; an image-continuous odd row
+    // retains its original bits and has a separate line-padded presentation.
+    for (const unsigned width : {4U, 3U}) {
+        auto packed = Pylon::CPylonImage::Create(Pylon::PixelType_Mono12p, width, 2U);
+        const std::size_t count = packed.GetImageSize();
+        auto* bytes = static_cast<std::uint8_t*>(packed.GetBuffer());
+        std::memset(bytes, 0, count);
+        // Two normal 12-bit codes 0x123 and 0x456 at the first two pixels.
+        bytes[0] = 0x23; bytes[1] = 0x61; bytes[2] = 0x45;
+        const std::vector<std::uint8_t> original(bytes, bytes + count);
+        const auto delivered = adapter.convertGraphicsImageFrame(packed, {}, storage, 1003U);
+        assert(delivered && delivered->sourceComponents().size() == 1U && delivered->images().size() == 1U);
+        const auto& originalResource = delivered->sourceComponents().front().payload;
+        const auto& presentation = delivered->images().front();
+        assert(originalResource.layout.standardLayoutFormat->code == 0x010c0047U);
+        assert(originalResource.partBytes[0].size() == count);
+        assert(std::memcmp(originalResource.partBytes[0].data(), original.data(), count) == 0);
+        assert(presentation.payload.pixelFormat == GraphicsImagePixelFormat::Mono12);
+        assert(presentation.payload.packing == GraphicsImagePacking::Packed);
+        assert(std::memcmp(presentation.payload.data(), original.data(), 3U) == 0);
+        if (width == 4U) {
+            assert(presentation.payload.data() == originalResource.partBytes[0].data());
+            assert(presentation.descriptor.sampleAliases.size() == 1U);
+        } else {
+            assert(originalResource.layout.parts[0].raster->boundary == GraphicsSampleRowBoundary::ImageContinuous);
+            assert(presentation.payload.data() != originalResource.partBytes[0].data());
+            assert(presentation.descriptor.derivedFromSources.size() == 1U);
+        }
+    }
+
+    // Native unpacked word, Bayer, and documented GigE pair formats retain
+    // the precise original code and actual source bytes instead of a Mono16 guess.
+    const struct {
+        Pylon::EPixelType pylon;
+        GraphicsImagePixelFormat expected;
+        GraphicsImagePacking packing;
+        const char* domain;
+        std::uint32_t standardCode;
+    } exact[] = {
+        {Pylon::PixelType_Mono12, GraphicsImagePixelFormat::Mono12,
+            GraphicsImagePacking::LowBits, GraphicsFormatAuthority::Pfnc, 0x01100005U},
+        {Pylon::PixelType_BayerRG12, GraphicsImagePixelFormat::BayerRG12,
+            GraphicsImagePacking::LowBits, GraphicsFormatAuthority::Pfnc, 0x01100011U},
+        {Pylon::PixelType_Mono12packed, GraphicsImagePixelFormat::Mono12,
+            GraphicsImagePacking::PackedPairs, GraphicsFormatAuthority::GigEVision, 0x010c0006U},
+    };
+    for (const auto& test : exact) {
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(test.pylon));
+        auto input = Pylon::CPylonImage::Create(test.pylon, 4U, 2U);
+        auto* bytes = static_cast<std::uint8_t*>(input.GetBuffer());
+        for (std::size_t n = 0; n < input.GetImageSize(); ++n)
+            bytes[n] = static_cast<std::uint8_t>((n & 1U) ? 0x05U : 0x12U);
+        const auto delivered = adapter.convertGraphicsImageFrame(input, {}, storage, 1005U);
+        assert(delivered && delivered->sourceComponents().size() == 1U && delivered->images().size() == 1U);
+        const auto& original = delivered->sourceComponents().front().payload;
+        assert(original.layout.standardLayoutFormat->authority == test.domain);
+        assert(original.layout.standardLayoutFormat->code == test.standardCode);
+        const auto& view = delivered->images().front().payload;
+        assert(view.pixelFormat == test.expected && view.packing == test.packing);
+        assert(view.pixels.data() == original.partBytes[0].data());
+        assert(std::memcmp(original.partBytes[0].data(), bytes, input.GetImageSize()) == 0);
+    }
+
+    // Existing YUV display projection remains available. Its documented
+    // original YUV format is not falsely advertised as a YCbCr native alias.
+    {
+        auto yuv = Pylon::CPylonImage::Create(Pylon::PixelType_YUV422packed, 4U, 2U);
+        const std::uint8_t bytes[] = {90,82,240,82,90,82,240,82,240,41,110,41,240,41,110,41};
+        assert(yuv.GetImageSize() == sizeof(bytes));
+        std::memcpy(yuv.GetBuffer(), bytes, sizeof(bytes));
+        const auto delivered = adapter.convertGraphicsImageFrame(yuv, {}, storage, 1006U);
+        assert(delivered && delivered->images().size() == 1U);
+        const auto& original = delivered->sourceComponents().front().payload;
+        const auto& display = delivered->images().front();
+        assert(original.layout.standardLayoutFormat->code == 0x0210001fU);
+        assert(std::memcmp(original.partBytes[0].data(), bytes, sizeof(bytes)) == 0);
+        assert(display.payload.pixelFormat == GraphicsImagePixelFormat::YCbCr422_8_CbYCrY);
+        assert(display.descriptor.sampleAliases.empty() && display.descriptor.derivedFromSources.size() == 1U);
+        assert(std::memcmp(display.payload.data(), bytes, sizeof(bytes)) == 0);
+    }
+
+    // Signed Mono8 is an ordinary known PFNC encoding. GE has no verified
+    // signed native image interpretation yet, so preserve raw codes instead
+    // of displaying negative samples as fabricated unsigned values.
+    {
+        auto signedImage = Pylon::CPylonImage::Create(Pylon::PixelType_Mono8signed, 2U, 2U);
+        const std::uint8_t signedCodes[] = {0x80,0xff,0x00,0x7f};
+        std::memcpy(signedImage.GetBuffer(), signedCodes, sizeof(signedCodes));
+        const auto delivered = adapter.convertGraphicsImageFrame(signedImage, {}, storage, 1007U);
+        assert(delivered && delivered->sourceComponents().size() == 1U && delivered->images().empty());
+        const auto& original = delivered->sourceComponents().front().payload;
+        assert(original.layout.standardLayoutFormat->code == 0x01080002U);
+        assert(std::memcmp(original.partBytes[0].data(), signedCodes, sizeof(signedCodes)) == 0);
+    }
+
+    // Three actual pylon plane views, exact bytes, and the existing BGR
+    // converter output, linked to but not mislabelled as the original.
+    auto planar = Pylon::CPylonImage::Create(Pylon::PixelType_RGB8planar, 2U, 2U);
+    const std::uint8_t rgb[] = {10,11,12,13,20,21,22,23,30,31,32,33};
+    std::memcpy(planar.GetBuffer(), rgb, sizeof(rgb));
+    const auto converted = adapter.convertGraphicsImageFrame(planar, {}, storage, 1004U);
+    assert(converted && converted->sourceComponents().size() == 1U && converted->images().size() == 1U);
+    const auto& planes = converted->sourceComponents().front().payload;
+    assert(planes.layout.standardLayoutFormat->code == 0x02180021U && planes.partBytes.size() == 3U);
+    for (std::size_t plane = 0U; plane < 3U; ++plane) {
+        assert(planes.partBytes[plane].size() == 4U);
+        assert(std::memcmp(planes.partBytes[plane].data(), rgb + 4U * plane, 4U) == 0);
+    }
+    const auto& bgr = converted->images().front();
+    assert(bgr.payload.pixelFormat == GraphicsImagePixelFormat::BGR24);
+    assert(bgr.payload.data()[0] == 30U && bgr.payload.data()[1] == 20U && bgr.payload.data()[2] == 10U);
+    assert(bgr.descriptor.derivedFromSources.size() == 1U
+        && !bgr.descriptor.derivedFromSources.front().partIndex);
+    std::puts("Camera canonical 10 normal source cases: padding/reserve, PFNC dense/repacked, word/CFA/GigE, YUV derived, signed raw, RGB8 planar: PASS");
+}
+
+int main(int argc, char** argv)
 {
     Pylon::PylonAutoInitTerm autoInit;
+    if (argc == 2 && std::strcmp(argv[1], "--source-layout") == 0) {
+        verifyCanonicalImageSources(PylonGraphicsFrameAdapter{});
+        return 0;
+    }
 
     Pylon::CPylonImage source = Pylon::CPylonImage::Create(
         Pylon::PixelType_Mono8,
