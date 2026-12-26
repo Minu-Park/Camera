@@ -866,6 +866,16 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     StereoReport report;
     report.first = rangeRejection; report.list = anomalies; report.sequence = frameSequence;
     if (isCancelled(cancelled)) return false;
+    const auto hasReadableSamples = [](const CameraStereoPartView& part) noexcept {
+        return part.IsValid() && part.data && part.bytes != 0U;
+    };
+    // Other readable original components belong to a frame of this
+    // acquisition, but cannot substitute for a selected Stereo sample.
+    // A selected readable, unsupported layout can still publish raw-only.
+    if (!hasReadableSamples(parts.intensity) && !hasReadableSamples(ace ? parts.disparity : parts.range)) {
+        (void)planStereo(parts, profile, ace, report, false, false);
+        return false;
+    }
     applyFrameId(builder, capture);
     bool retained = false;
     bool intensityAlias = false, rangeAlias = false, disparityAlias = false;
