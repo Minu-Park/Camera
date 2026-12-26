@@ -1,5 +1,7 @@
 ## Unreleased
 
+- Do not admit an empty Stereo selection solely because a nonselected original component is readable; selected raw-only and partial image or range frames remain deliverable.
+
 - Preserve the SDK-reported pylon pixel identity, exact original readable bytes, physical layout and multipart component information in the frame's canonical source contract. Standard-compatible views share those samples; explicit conversions and calibrated Range outputs retain source lineage, and unqualified formats remain raw instead of being presented as another pixel type. Preserve available multipart source IDs, ROI offsets and vertical padding; normalize derived presentations of bottom-up SDK images without altering their original samples. Reuse adapter-owned metadata descriptors without retaining SDK sample pointers.
 
 - Receive images straight into Playground's frame memory. pylon writes unpacked images where they are shown, so they are not copied any more. Images that need a conversion are still written once.

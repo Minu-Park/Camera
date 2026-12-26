@@ -1059,6 +1059,84 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     std::puts("Camera normal Stereo XYZ/disparity and blaze XYZ source-lineage fixtures: PASS");
 }
 
+static void verifyStereoSelectionAdmission(const PylonGraphicsFrameAdapter& adapter)
+{
+    const float xyz[] = {1,2,3, 4,5,6, 7,8,9, 10,11,12};
+    const std::uint16_t disparity[] = {16,32,64,128};
+    const std::uint16_t confidence[] = {7,8,9,10};
+    const std::uint8_t mono[] = {11,22,33,44};
+    const std::uint8_t raw[] = {0x35U, 0xacU}; // ordinary pylon-specific Mono1packed
+    const auto part = [](const void* data, std::size_t bytes, Pylon::EPixelType type,
+                         std::size_t width, std::size_t stride, std::uint32_t index, std::uint64_t componentType) {
+        CameraStereoPartView value;
+        value.valid = true; value.data = data; value.bytes = bytes; value.pixelType = type;
+        value.width = width; value.height = 2U; value.hasStride = true; value.stride = stride;
+        value.index = index; value.componentType = componentType;
+        return value;
+    };
+    const auto xyzPart = part(xyz, sizeof(xyz), Pylon::PixelType_Coord3D_ABC32f, 2U, 24U, 0U, Pylon::ComponentType_Range);
+    const auto disparityPart = part(disparity, sizeof(disparity), Pylon::PixelType_Coord3D_C16, 2U, 4U, 1U, Pylon::ComponentType_Disparity);
+    const auto confidencePart = part(confidence, sizeof(confidence), Pylon::PixelType_Confidence16, 2U, 4U, 2U, Pylon::ComponentType_Confidence);
+    const auto rawImage = part(raw, sizeof(raw), Pylon::PixelType_Mono1packed, 8U, 1U, 3U, Pylon::ComponentType_Intensity);
+    const auto monoImage = part(mono, sizeof(mono), Pylon::PixelType_Mono8, 2U, 2U, 3U, Pylon::ComponentType_Intensity);
+    PylonScene3DProfile profile;
+    profile.geometry = PylonScene3DProfile::GeometryKind::DisparityReconstruction;
+    profile.coordinateScale = 1.0; profile.baseline = 1.0; profile.focalLength = 1.0;
+
+    for (const auto family : {PylonScene3DProfile::DeviceFamily::StereoMini,
+                              PylonScene3DProfile::DeviceFamily::StereoAce}) {
+        profile.family = family;
+        const bool ace = family == PylonScene3DProfile::DeviceFamily::StereoAce;
+        const auto& alternate = ace ? xyzPart : disparityPart;
+        for (const bool reportedInventory : {false, true}) {
+            CameraStereoParts input;
+            // The inactive geometry can be a genuine readable component;
+            // it is not selected by this Stereo family. Both selected
+            // components are simply absent, not malformed buffers.
+            if (ace) input.range = alternate; else input.disparity = alternate;
+            if (reportedInventory) input.originals = {alternate, confidencePart};
+            BudgetSource noSamples;
+            GraphicsFrameError error = GraphicsFrameError::None;
+            PylonFrameAnomalies anomalies;
+            std::optional<PylonRangeRejection> first;
+            const auto none = adapter.convertStereoParts(input, profile, noSamples, 1114U, &first, &error, nullptr, &anomalies);
+            assert(!none && noSamples.calls == 0U && noSamples.allocator->reserves == 0U
+                && error == GraphicsFrameError::InvalidInput);
+            assert(first && first->reason == PylonRangeRejection::Reason::MissingRange);
+            assert(anomalies.count >= 1U);
+
+            for (const auto* selected : {&rawImage, &monoImage}) {
+                auto partial = input;
+                partial.intensity = *selected;
+                if (reportedInventory) partial.originals.push_back(*selected);
+                BudgetSource admitted;
+                error = GraphicsFrameError::None;
+                const auto frame = adapter.convertStereoParts(partial, profile, admitted, 1115U, nullptr, &error);
+                assert(frame && !frame->hasRangeFrame() && error == GraphicsFrameError::None);
+                assert(admitted.calls == 1U && admitted.allocator->reserves == 1U);
+                assert(frame->sourceComponents().size() == (reportedInventory ? 3U : 2U));
+                const auto selectedId = "source-part-" + std::to_string(selected->index);
+                const auto sources = frame->sourceComponents();
+                const auto found = std::find_if(sources.begin(), sources.end(), [&](const auto& source) {
+                    return source.descriptor.id == selectedId;
+                });
+                assert(found != sources.end());
+                const auto& original = found->payload;
+                assert(original.partBytes[0].size() == selected->bytes);
+                assert(std::memcmp(original.partBytes[0].data(), selected->data, selected->bytes) == 0);
+                if (selected == &rawImage) {
+                    assert(!frame->hasImage() && original.layout.format
+                        && original.layout.format->code == static_cast<std::uint32_t>(Pylon::PixelType_Mono1packed));
+                } else {
+                    assert(frame->hasImage() && frame->images().front().payload.data() == original.partBytes[0].data());
+                    assert(frame->images().front().descriptor.sampleAliases.size() == 1U);
+                }
+            }
+        }
+    }
+    std::puts("Camera ordinary Stereo selected-source admission and partial/raw-only frames: PASS");
+}
+
 template<typename MakeFrame>
 static void reportCanonicalWarmAllocations(const char* name, MakeFrame&& makeFrame)
 {
@@ -1127,8 +1205,13 @@ int main(int argc, char** argv)
         return 0;
     }
 
+    if (argc == 2 && std::strcmp(argv[1], "--source-selection") == 0) {
+        verifyStereoSelectionAdmission(PylonGraphicsFrameAdapter{});
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--source-multipart") == 0) {
         verifyCanonicalMultipartSources(PylonGraphicsFrameAdapter{});
+        verifyStereoSelectionAdmission(PylonGraphicsFrameAdapter{});
         return 0;
     }
 
@@ -1154,6 +1237,7 @@ int main(int argc, char** argv)
     verifyCanonicalImageSources(adapter);
     verifyBottomUpSourceRows(adapter);
     verifyCanonicalMultipartSources(adapter);
+    verifyStereoSelectionAdmission(adapter);
     measureCanonicalWarmNormalAllocations(adapter);
     verifyBayer8FrameDelivery(adapter);
     verifyWordAlignedBayerFrameDelivery(adapter);
