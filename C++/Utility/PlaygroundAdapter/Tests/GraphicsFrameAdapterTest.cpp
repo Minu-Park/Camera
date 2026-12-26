@@ -740,11 +740,108 @@ static void verifyCanonicalImageSources(const PylonGraphicsFrameAdapter& adapter
     std::puts("Camera canonical 10 normal source cases: padding/reserve, PFNC dense/repacked, word/CFA/GigE, YUV derived, signed raw, RGB8 planar: PASS");
 }
 
+static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& adapter)
+{
+    const float xyz[] = {1,2,3, 4,5,6, 7,8,9, 10,11,12};
+    const std::uint16_t intensity[] = {100,200,300,400};
+    const std::uint16_t confidence[] = {7,8,9,10};
+    const std::uint16_t disparity[] = {16,32,64,128};
+    const auto part = [](const void* data, std::size_t size, Pylon::EPixelType type,
+                         std::size_t stride, std::uint32_t ordinal, std::uint64_t componentType) {
+        CameraStereoPartView value;
+        value.data = data; value.bytes = size; value.pixelType = type;
+        value.width = 2; value.height = 2; value.stride = stride;
+        value.valid = true; value.hasStride = true; value.index = ordinal;
+        value.componentType = componentType; value.paddingReported = true;
+        return value;
+    };
+    const auto xyzPart = part(xyz, sizeof(xyz), Pylon::PixelType_Coord3D_ABC32f, 24U, 0U, Pylon::ComponentType_Range);
+    const auto intensityPart = part(intensity, sizeof(intensity), Pylon::PixelType_Mono16, 4U, 1U, Pylon::ComponentType_Intensity);
+    const auto confidencePart = part(confidence, sizeof(confidence), Pylon::PixelType_Confidence16, 4U, 2U, Pylon::ComponentType_Confidence);
+    const auto disparityPart = part(disparity, sizeof(disparity), Pylon::PixelType_Coord3D_C16, 4U, 3U, Pylon::ComponentType_Disparity);
+    GraphicsLocalFrameContextSource storage;
+    const auto verifyOriginal = [](const GraphicsFrame& frame, const CameraStereoPartView& expected) {
+        const auto id = "source-part-" + std::to_string(expected.index);
+        for (const auto& original : frame.sourceComponents()) {
+            if (original.descriptor.id != id) continue;
+            assert(original.payload.layout.source.componentType == expected.componentType);
+            assert(original.payload.layout.parts[0].source.partId == expected.index);
+            assert(original.payload.layout.format->code == static_cast<std::uint32_t>(expected.pixelType));
+            assert(original.payload.partBytes[0].size() == expected.bytes);
+            assert(std::memcmp(original.payload.partBytes[0].data(), expected.data, expected.bytes) == 0);
+            return original.payload.partBytes[0].data();
+        }
+        assert(false && "every actual original component must be retained");
+        return static_cast<const std::uint8_t*>(nullptr);
+    };
+
+    CameraStereoParts stereoParts;
+    stereoParts.range = xyzPart; stereoParts.intensity = intensityPart;
+    // Extra ordinary source component that the typed Stereo view does not use.
+    stereoParts.originals = {xyzPart, intensityPart, confidencePart};
+    PylonScene3DProfile profile;
+    profile.family = PylonScene3DProfile::DeviceFamily::StereoMini;
+    const auto stereo = adapter.convertStereoParts(stereoParts, profile, storage, 1101U);
+    assert(stereo && stereo->sourceComponents().size() == 3U && stereo->hasRangeFrame());
+    verifyOriginal(*stereo, xyzPart);
+    verifyOriginal(*stereo, confidencePart);
+    assert(stereo->images().front().payload.data() == verifyOriginal(*stereo, intensityPart));
+    const auto& range = stereo->ranges().front();
+    assert(range.payload.lengthUnit == GraphicsLengthUnit::Millimeter);
+    assert(range.payload.xValues[1] == 4.0F && range.payload.yValues[1] == 5.0F && range.payload.zValues[1] == 6.0F);
+    assert(range.payload.intensity[1] == 200.0F);
+    assert(range.descriptor.derivedFromSources.size() == 2U);
+
+    // Normal calibrated disparity is transformed, not relabelled as Z.
+    stereoParts.range = {}; stereoParts.disparity = disparityPart;
+    stereoParts.originals = {intensityPart, confidencePart, disparityPart};
+    profile.family = PylonScene3DProfile::DeviceFamily::StereoAce;
+    profile.coordinateScale = 0.5; profile.coordinateOffset = 0.0;
+    profile.baseline = 0.1; profile.focalLength = 100.0;
+    const auto ace = adapter.convertStereoParts(stereoParts, profile, storage, 1102U);
+    assert(ace && ace->hasRangeFrame() && ace->sourceComponents().size() == 3U);
+    verifyOriginal(*ace, disparityPart);
+    verifyOriginal(*ace, confidencePart);
+    const auto& aceRange = ace->ranges().front();
+    assert(std::abs(aceRange.payload.zValues[0] - 1250.0F) < 0.001F);
+    assert(aceRange.descriptor.derivedFromSources.size() == 2U);
+
+    // blaze XYZ plus ordinary native intensity/confidence. Source XYZ is
+    // interleaved; the derived Range keeps physically separate X/Y/Z.
+    BlazeRangeSource blaze;
+    blaze.coordinates = reinterpret_cast<const std::uint8_t*>(xyz);
+    blaze.coordinateStride = 24U; blaze.coordinateReadableBytes = sizeof(xyz);
+    blaze.width = 2; blaze.height = 2;
+    blaze.intensity = {reinterpret_cast<const std::uint8_t*>(intensity), 4U, Pylon::PixelType_Mono16,
+        sizeof(intensity), 2, 2, 1U};
+    blaze.confidence = {reinterpret_cast<const std::uint8_t*>(confidence), 4U, Pylon::PixelType_Confidence16,
+        sizeof(confidence), 2, 2, 2U};
+    blaze.hasIntensity = true; blaze.hasConfidence = true;
+    blaze.originalParts = {xyzPart, intensityPart, confidencePart};
+    const auto result = BlazeGraphicsFrameAdapter{}.convertSource(blaze, storage, 1103U);
+    assert(result && result->hasRangeFrame() && result->sourceComponents().size() == 3U);
+    verifyOriginal(*result, xyzPart);
+    verifyOriginal(*result, confidencePart);
+    assert(result->images().front().payload.data() == verifyOriginal(*result, intensityPart));
+    const auto& blazeRange = result->ranges().front();
+    assert(blazeRange.payload.xValues[3] == 10.0F && blazeRange.payload.yValues[3] == 11.0F
+        && blazeRange.payload.zValues[3] == 12.0F);
+    assert(blazeRange.payload.intensity[3] == 400.0F && blazeRange.payload.confidence[3] == 10.0F);
+    assert(blazeRange.payload.lengthUnit == GraphicsLengthUnit::Millimeter);
+    assert(blazeRange.descriptor.derivedFromSources.size() == 3U);
+    std::puts("Camera normal Stereo XYZ/disparity and blaze XYZ source-lineage fixtures: PASS");
+}
+
 int main(int argc, char** argv)
 {
     Pylon::PylonAutoInitTerm autoInit;
     if (argc == 2 && std::strcmp(argv[1], "--source-layout") == 0) {
         verifyCanonicalImageSources(PylonGraphicsFrameAdapter{});
+        return 0;
+    }
+
+    if (argc == 2 && std::strcmp(argv[1], "--source-multipart") == 0) {
+        verifyCanonicalMultipartSources(PylonGraphicsFrameAdapter{});
         return 0;
     }
 

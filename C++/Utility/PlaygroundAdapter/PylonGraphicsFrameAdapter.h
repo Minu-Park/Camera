@@ -11,25 +11,13 @@
 #include <limits>
 #include <optional>
 
-/** Non-owning SDK part view; payload stays owned by the caller through conversion. */
-struct CameraStereoPartView
-{
-    const void* data = nullptr;
-    std::size_t bytes = 0, width = 0, height = 0, stride = 0, padding = 0;
-    Pylon::EPixelType pixelType = Pylon::PixelType_Undefined;
-    std::uint32_t index = (std::numeric_limits<std::uint32_t>::max)();
-    bool valid = false, hasStride = false;
-    std::optional<Pylon::EImageOrientation> orientation;
-    bool IsValid() const noexcept { return valid; }
-    const void* GetData() const noexcept { return data; }
-    std::size_t GetDataSize() const noexcept { return bytes; }
-    std::size_t GetWidth() const noexcept { return width; }
-    std::size_t GetHeight() const noexcept { return height; }
-    std::size_t GetPaddingX() const noexcept { return padding; }
-    Pylon::EPixelType GetPixelType() const noexcept { return pixelType; }
-    bool GetStride(std::size_t& out) const noexcept { out = stride; return hasStride; }
+#include "PylonSourceComponent.h"
+
+struct CameraStereoParts {
+    CameraStereoPartView intensity, range, disparity;
+    // Actual container views in reported order; synthetic callers may supply only selected components.
+    std::vector<CameraStereoPartView> originals;
 };
-struct CameraStereoParts { CameraStereoPartView intensity, range, disparity; };
 
 /**
  * @brief Converts pylon 2D images and multipart containers into a GraphicsFrameBuilder.

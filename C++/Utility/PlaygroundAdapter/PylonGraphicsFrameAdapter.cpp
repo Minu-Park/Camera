@@ -23,19 +23,11 @@ struct Coord3DPoint
 };
 
 using StereoParts = CameraStereoParts;
-
-[[nodiscard]] CameraStereoPartView stereoPartView(const Pylon::CPylonDataComponent& part)
-{
-    CameraStereoPartView view;
-    if (!part.IsValid()) return view;
-    view.valid = true;
-    view.data = part.GetData(); view.bytes = part.GetDataSize();
-    view.width = part.GetWidth(); view.height = part.GetHeight();
-    view.pixelType = part.GetPixelType(); view.padding = part.GetPaddingX();
-    view.hasStride = part.GetStride(view.stride);
-    view.index = (std::numeric_limits<std::uint32_t>::max)();
-    return view;
-}
+using CameraAdapterDetail::pylonSourceLayout;
+using CameraAdapterDetail::retainPylonSource;
+using CameraAdapterDetail::retainPylonPart;
+using CameraAdapterDetail::pylonPartView;
+using CameraAdapterDetail::pylonPartId;
 
 [[nodiscard]] StereoParts stereoParts(const Pylon::CPylonDataContainer& container)
 {
@@ -43,10 +35,12 @@ using StereoParts = CameraStereoParts;
     for (std::size_t i = 0; i < container.GetDataComponentCount(); ++i) {
         auto part = container.GetDataComponent(i);
         if (!part.IsValid()) continue;
+        auto view = pylonPartView(part, static_cast<std::uint32_t>(i));
+        if (view.data && view.bytes) parts.originals.push_back(view);
         switch (part.GetComponentType()) {
-        case Pylon::ComponentType_Intensity: if (!parts.intensity.IsValid()) { parts.intensity = stereoPartView(part); parts.intensity.index = static_cast<std::uint32_t>(i); } break;
-        case Pylon::ComponentType_Range: if (!parts.range.IsValid()) { parts.range = stereoPartView(part); parts.range.index = static_cast<std::uint32_t>(i); } break;
-        case Pylon::ComponentType_Disparity: if (!parts.disparity.IsValid()) { parts.disparity = stereoPartView(part); parts.disparity.index = static_cast<std::uint32_t>(i); } break;
+        case Pylon::ComponentType_Intensity: if (!parts.intensity.IsValid()) parts.intensity = view; break;
+        case Pylon::ComponentType_Range: if (!parts.range.IsValid()) parts.range = view; break;
+        case Pylon::ComponentType_Disparity: if (!parts.disparity.IsValid()) parts.disparity = view; break;
         default: break;
         }
     }
@@ -265,162 +259,6 @@ void copyContinuousRows(std::uint8_t* const destination, const std::size_t desti
 constexpr std::size_t kIntMax = static_cast<std::size_t>((std::numeric_limits<int>::max)());
 constexpr std::size_t kSizeMax = (std::numeric_limits<std::size_t>::max)();
 
-// pylon exposes EPixelType, not the camera's own PixelFormat enum/namespace.
-// Preserve the reported SDK code and attach only documented standard equivalences.
-// See pylon PixelType.h and Basler Image Handling Support / EPixelType.
-[[nodiscard]] std::optional<GraphicsFormatIdentity> pylonReportedFormat(Pylon::EPixelType type)
-{
-    if (type == Pylon::PixelType_Undefined) return std::nullopt;
-    return GraphicsFormatIdentity{GraphicsFormatAuthority::Vendor,
-        static_cast<std::uint32_t>(type), std::nullopt, "Basler.pylon.EPixelType"};
-}
-
-[[nodiscard]] std::optional<GraphicsFormatIdentity> standardPylonLayout(Pylon::EPixelType type)
-{
-    const char* authority = GraphicsFormatAuthority::Pfnc;
-    switch (type) {
-    case Pylon::PixelType_Mono10packed:
-    case Pylon::PixelType_Mono12packed:
-    case Pylon::PixelType_BayerGR12Packed:
-    case Pylon::PixelType_BayerRG12Packed:
-    case Pylon::PixelType_BayerGB12Packed:
-    case Pylon::PixelType_BayerBG12Packed:
-        authority = GraphicsFormatAuthority::GigEVision;
-        break;
-    case Pylon::PixelType_Mono8:
-    case Pylon::PixelType_Mono8signed:
-    case Pylon::PixelType_Mono10:
-    case Pylon::PixelType_Mono12:
-    case Pylon::PixelType_Mono16:
-    case Pylon::PixelType_Mono10p:
-    case Pylon::PixelType_Mono12p:
-    case Pylon::PixelType_BayerGR8:
-    case Pylon::PixelType_BayerGR10:
-    case Pylon::PixelType_BayerGR12:
-    case Pylon::PixelType_BayerGR16:
-    case Pylon::PixelType_BayerGR10p:
-    case Pylon::PixelType_BayerGR12p:
-    case Pylon::PixelType_BayerRG8:
-    case Pylon::PixelType_BayerRG10:
-    case Pylon::PixelType_BayerRG12:
-    case Pylon::PixelType_BayerRG16:
-    case Pylon::PixelType_BayerRG10p:
-    case Pylon::PixelType_BayerRG12p:
-    case Pylon::PixelType_BayerGB8:
-    case Pylon::PixelType_BayerGB10:
-    case Pylon::PixelType_BayerGB12:
-    case Pylon::PixelType_BayerGB16:
-    case Pylon::PixelType_BayerGB10p:
-    case Pylon::PixelType_BayerGB12p:
-    case Pylon::PixelType_BayerBG8:
-    case Pylon::PixelType_BayerBG10:
-    case Pylon::PixelType_BayerBG12:
-    case Pylon::PixelType_BayerBG16:
-    case Pylon::PixelType_BayerBG10p:
-    case Pylon::PixelType_BayerBG12p:
-    case Pylon::PixelType_RGB8packed:
-    case Pylon::PixelType_BGR8packed:
-    case Pylon::PixelType_RGBA8packed:
-    case Pylon::PixelType_BGRA8packed:
-    case Pylon::PixelType_RGB10packed:
-    case Pylon::PixelType_BGR10packed:
-    case Pylon::PixelType_RGB12packed:
-    case Pylon::PixelType_BGR12packed:
-    case Pylon::PixelType_RGB16packed:
-    case Pylon::PixelType_RGB8planar:
-    case Pylon::PixelType_RGB10planar:
-    case Pylon::PixelType_RGB12planar:
-    case Pylon::PixelType_RGB16planar:
-    case Pylon::PixelType_YUV422packed:
-    case Pylon::PixelType_YUV422_YUYV_Packed:
-    case Pylon::PixelType_BiColorRGBG8:
-    case Pylon::PixelType_BiColorRGBG10:
-    case Pylon::PixelType_BiColorRGBG10p:
-    case Pylon::PixelType_BiColorRGBG12:
-    case Pylon::PixelType_BiColorRGBG12p:
-    case Pylon::PixelType_BiColorBGRG8:
-    case Pylon::PixelType_BiColorBGRG10:
-    case Pylon::PixelType_BiColorBGRG10p:
-    case Pylon::PixelType_BiColorBGRG12:
-    case Pylon::PixelType_BiColorBGRG12p:
-        break;
-    default: return std::nullopt;
-    }
-    const auto code = static_cast<std::uint32_t>(type);
-    if (!GraphicsFormatRegistry::find(authority, code)) return std::nullopt;
-    return GraphicsFormatIdentity{authority, code, std::nullopt, {}};
-}
-
-[[nodiscard]] GraphicsSampleComponentLayout pylonSourceLayout(
-    const CameraStereoPartView& source)
-{
-    GraphicsSampleComponentLayout layout;
-    layout.format = pylonReportedFormat(source.pixelType);
-    layout.standardLayoutFormat = standardPylonLayout(source.pixelType);
-    if (source.width && source.height)
-        layout.extent = GraphicsSampleExtent{source.width, source.height};
-    GraphicsSamplePartLayout part;
-    part.extent = layout.extent;
-    part.source.reportedWidth = source.width;
-    part.source.reportedHeight = source.height;
-    part.source.reportedXPadding = source.padding;
-    if (source.index != (std::numeric_limits<std::uint32_t>::max)())
-        part.source.partId = source.index;
-
-    // GetStride is the actual byte distance between rows. For a continuous
-    // packed image pylon deliberately reports no stride (ComputeStride).
-    if (layout.extent && !Pylon::IsPlanar(source.pixelType) && !Pylon::IsYUVSemiplanar(source.pixelType)) {
-        part.kind = GraphicsSampleStorageKind::Raster;
-        if (source.hasStride && source.stride && source.stride <= kSizeMax / 8U
-            && source.height - 1U <= (source.bytes - 1U) / source.stride)
-            part.raster = GraphicsRasterLayout{GraphicsSampleRowBoundary::LinePadded, source.stride * 8U};
-        else if (!source.hasStride && !source.padding && Pylon::IsPacked(source.pixelType))
-            part.raster = GraphicsRasterLayout{GraphicsSampleRowBoundary::ImageContinuous, std::nullopt};
-    }
-    if (layout.standardLayoutFormat) {
-        // Grouped GigE bytes are not little-endian scalar words or a PFNC bitstream.
-        if (layout.standardLayoutFormat->authority == GraphicsFormatAuthority::GigEVision) {
-            part.byteOrder = GraphicsSampleByteOrder::NotApplicable;
-            part.bitOrder = GraphicsSampleBitOrder::NotApplicable;
-        } else if (Pylon::IsPackedInLsbFormat(source.pixelType)) {
-            part.byteOrder = GraphicsSampleByteOrder::NotApplicable;
-            part.bitOrder = GraphicsSampleBitOrder::LeastSignificantFirst;
-        } else if (const auto native = nativeFormat(source.pixelType);
-                   native.packing == GraphicsImagePacking::LowBits
-                   || native.format == GraphicsImagePixelFormat::Mono16
-                   || native.format == GraphicsImagePixelFormat::BayerGR16
-                   || native.format == GraphicsImagePixelFormat::BayerRG16
-                   || native.format == GraphicsImagePixelFormat::BayerGB16
-                   || native.format == GraphicsImagePixelFormat::BayerBG16) {
-            // Pylon's unpacked word images (e.g. Mono12 from pylon Viewer)
-            // have little-endian samples on the supported platforms.
-            part.byteOrder = GraphicsSampleByteOrder::LittleEndian;
-        } else {
-            switch (source.pixelType) {
-            case Pylon::PixelType_RGB10packed: case Pylon::PixelType_BGR10packed:
-            case Pylon::PixelType_RGB12packed: case Pylon::PixelType_BGR12packed:
-            case Pylon::PixelType_RGB16packed:
-            case Pylon::PixelType_BiColorRGBG10: case Pylon::PixelType_BiColorBGRG10:
-            case Pylon::PixelType_BiColorRGBG12: case Pylon::PixelType_BiColorBGRG12:
-                part.byteOrder = GraphicsSampleByteOrder::LittleEndian; break;
-            default: break;
-            }
-        }
-    }
-    layout.parts.push_back(std::move(part));
-    return layout;
-}
-
-void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampleComponentLayout& layout,
-                       const std::vector<GraphicsSamplePartSource>& parts, const CameraCaptureFacts& capture,
-                       const std::optional<Pylon::EImageOrientation> orientation = std::nullopt)
-{
-    auto original = builder.addSourceComponent("source-image", layout, parts, "Original Image");
-    CameraAdapterDetail::applyCapture(original.capture(), capture);
-    if (orientation)
-        original.capture().attributes.setInteger("Basler.pylon.ImageOrientation", static_cast<int>(*orientation));
-}
-
 void addPylonAlias(GraphicsFrameBuilder& builder, const CameraStereoPartView& part,
                    const CameraCaptureFacts& capture, std::uint64_t frameSequence)
 {
@@ -492,32 +330,6 @@ void diagnoseStereoLayout(const StereoReport& report, const CameraStereoPartView
         report.add(part, StereoReport::Reason::TruncatedData, rowBytes, stride, required);
 }
 
-[[nodiscard]] std::size_t stereoElementBytes(const Pylon::EPixelType type) noexcept
-{
-    switch (graphicsPixelFormat(type)) {
-    case GraphicsImagePixelFormat::Mono8: return 1U;
-    case GraphicsImagePixelFormat::Mono16: return 2U;
-    case GraphicsImagePixelFormat::RGB24:
-    case GraphicsImagePixelFormat::BGR24: return 3U;
-    case GraphicsImagePixelFormat::RGBA32:
-    case GraphicsImagePixelFormat::BGRA32: return 4U;
-    default: break;
-    }
-    std::uint32_t bits = 0U;
-    try { bits = Pylon::BitPerPixel(type); } catch (...) {}
-    return bits != 0U && bits % 8U == 0U ? bits / 8U : 1U;
-}
-
-[[nodiscard]] GraphicsImagePixelFormat stereoFormatForBytes(const std::size_t bytes) noexcept
-{
-    switch (bytes) {
-    case 2U: return GraphicsImagePixelFormat::Mono16;
-    case 3U: return GraphicsImagePixelFormat::RGB24;
-    case 4U: return GraphicsImagePixelFormat::Mono32;
-    default: return GraphicsImagePixelFormat::Mono8;
-    }
-}
-
 /** One planned image part: its own declared extent, format and effective source stride. */
 struct StereoImagePlan
 {
@@ -530,9 +342,9 @@ struct StereoImagePlan
 };
 
 /**
- * Plans a part as an image at its own width, height and element size. A format GE does not know
- * maps to the GE type with the same bytes per element, else to raw bytes. `because` names the
- * reason a range part is published as an image instead of a range, recorded once for the part.
+ * Plans an existing semantic image or known unsigned coordinate/confidence code view.
+ * Other formats remain available as original source bytes; do not invent a pixel type
+ * from the sample count. `because` records the reason a Range view is unavailable.
  */
 [[nodiscard]] StereoImagePlan planStereoImage(const CameraStereoPartView& part, const StereoReport& report,
     const PylonRangeRejection::Reason absentReason, const std::optional<PylonRangeRejection::Reason> because)
@@ -542,11 +354,18 @@ struct StereoImagePlan
     if (!part.IsValid()) { report.add(part, absentReason); return plan; }
     if (!part.data || !part.bytes) { report.add(part, Reason::MissingData); return plan; }
     auto format = graphicsPixelFormat(part.pixelType);
-    const bool unexpected = format == GraphicsImagePixelFormat::Unknown;
-    const auto elementBytes = stereoElementBytes(part.pixelType);
-    if (unexpected) format = stereoFormatForBytes(elementBytes);
+    switch (part.pixelType) {
+    case Pylon::PixelType_Coord3D_C8: case Pylon::PixelType_Confidence8:
+        format = GraphicsImagePixelFormat::Mono8; break;
+    case Pylon::PixelType_Coord3D_C16: case Pylon::PixelType_Confidence16:
+        format = GraphicsImagePixelFormat::Mono16; break;
+    case Pylon::PixelType_Mono8signed:
+        format = GraphicsImagePixelFormat::Unknown; break;
+    default: break;
+    }
     if (because) report.add(part, *because);
-    else if (unexpected) report.add(part, Reason::UnsupportedFormat);
+    else if (format == GraphicsImagePixelFormat::Unknown) report.add(part, Reason::UnsupportedFormat);
+    if (format == GraphicsImagePixelFormat::Unknown) return plan;
 
     std::size_t imageWidth = part.width;
     plan.degenerate = !part.width || !part.height || part.width > kIntMax || part.height > kIntMax;
@@ -557,10 +376,6 @@ struct StereoImagePlan
         plan.height = 1;
     } else {
         plan.height = static_cast<int>(part.height);
-        if (unexpected && elementBytes > 4U) {
-            if (part.width > kIntMax / elementBytes) { report.add(part, Reason::SizeLimitExceeded); return plan; }
-            imageWidth = part.width * elementBytes;
-        }
     }
     const auto rowBytes = GraphicsImageValidation::minimumRowBytes(
         format, GraphicsImagePacking::Packed, static_cast<int>(imageWidth));
@@ -714,30 +529,17 @@ void fillRgb(const CameraStereoPartView& part, const std::size_t stride, const i
         }
 }
 
-[[nodiscard]] bool canPlaceStereoImageDirect(const StereoImagePlan& plan, const CameraStereoPartView& part) noexcept
-{
-    return !plan.degenerate && part.data != nullptr && part.bytes != 0U
-        && plan.stride >= plan.rowBytes && plan.stride <= kIntMax
-        && static_cast<std::size_t>(plan.height) <= kSizeMax / plan.stride;
-}
-
-/** Adds one planned image part; in-place sources stay zero-copy inside a fixed buffer. */
 [[nodiscard]] GraphicsFrameBuilder::Image addStereoImage(
     GraphicsFrameBuilder& builder, const StereoImagePlan& plan, const CameraStereoPartView& part,
-    const char* id, const char* label, const CameraCaptureFacts& capture, const std::uint64_t frameSequence)
+    const char* id, const char* label, const std::string_view sourceId,
+    const CameraCaptureFacts& capture, const std::uint64_t frameSequence)
 {
-    auto image = [&]() {
-        if (canPlaceStereoImageDirect(plan, part)) {
-            const std::size_t extent = plan.stride * static_cast<std::size_t>(plan.height);
-            GraphicsImageSource source{
-                part.data, plan.width, plan.height, plan.format,
-                static_cast<int>(plan.stride), (std::min)(part.bytes, extent),
-                GraphicsImageConversion::Copy, 0U};
-            return builder.addImage(id, source, label, "primary");
-        }
-        return builder.addImage(id, plan.width, plan.height, plan.format, label, "primary");
-    }();
-    image->bitsPerPixel = GraphicsImageValidation::packedBitsPerPixel(plan.format);
+    const bool alias = !plan.degenerate && graphicsSourceCanAliasImage(pylonSourceLayout(part), 0U, part.bytes);
+    auto image = alias ? builder.addSourceImageView(id, sourceId, 0U, label, "primary")
+        : builder.addImage(id, plan.width, plan.height, plan.format, label, "primary");
+    if (!alias && part.data && part.bytes)
+        image.descriptor().derivedFromSources.push_back({std::string(sourceId), 0U});
+    image->bitsPerPixel = GraphicsImageValidation::storedBitsPerPixel(image->pixelFormat, image->packing);
     image->sourceFormat = static_cast<int>(part.pixelType);
     image->frameSequence = frameSequence;
     CameraAdapterDetail::applyCapture(image.capture(), capture);
@@ -747,7 +549,7 @@ void fillRgb(const CameraStereoPartView& part, const std::size_t stride, const i
 bool fillStereoImage(GraphicsFrameBuilder::Image& image, const StereoImagePlan& plan,
                      const CameraStereoPartView& part)
 {
-    if (canPlaceStereoImageDirect(plan, part)) return true;
+    if (!image.descriptor().sampleAliases.empty()) return true;
     std::uint8_t* const destination = image.data();
     if (!destination) return false;
     CameraAdapterDetail::copyPackedRows(destination, plan.rowBytes,
@@ -876,7 +678,7 @@ bool PylonGraphicsFrameAdapter::addDirectImageToBuilder(
     part.valid = true; part.data = result->GetBuffer(); part.bytes = result->GetImageSize();
     part.width = result->GetWidth(); part.height = result->GetHeight();
     part.pixelType = result->GetPixelType(); part.padding = result->GetPaddingX();
-    part.hasStride = result->GetStride(part.stride);
+    part.hasStride = result->GetStride(part.stride); part.paddingReported = true;
     if (!part.data || !part.bytes || part.bytes > result->GetBufferSize() || !part.width || !part.height)
         return false;
     const auto layout = pylonSourceLayout(part);
@@ -901,7 +703,7 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
         part.data = image.GetBuffer(); part.bytes = image.GetImageSize();
         part.width = image.GetWidth(); part.height = image.GetHeight();
         part.pixelType = image.GetPixelType(); part.valid = true;
-        part.hasStride = image.GetStride(part.stride); part.padding = image.GetPaddingX();
+        part.hasStride = image.GetStride(part.stride); part.padding = image.GetPaddingX(); part.paddingReported = true;
         part.orientation = image.GetOrientation();
         return convertImageViewToBuilder(part, builder, capture, frameSequence, rejection, cancelled);
     };
@@ -957,7 +759,7 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
     CameraStereoPartView original;
     original.data = image.GetBuffer(); original.bytes = image.GetImageSize();
     original.width = image.GetWidth(); original.height = image.GetHeight();
-    original.pixelType = sourceType; original.padding = image.GetPaddingX();
+    original.pixelType = sourceType; original.padding = image.GetPaddingX(); original.paddingReported = true;
     auto layout = pylonSourceLayout(original);
     std::vector<GraphicsSamplePartSource> sourceParts;
     std::vector<GraphicsSamplePartLayout> planeLayouts;
@@ -968,7 +770,7 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
         CameraStereoPartView view;
         view.data = plane.GetBuffer(); view.bytes = plane.GetImageSize();
         view.width = plane.GetWidth(); view.height = plane.GetHeight();
-        view.pixelType = plane.GetPixelType(); view.padding = plane.GetPaddingX();
+        view.pixelType = plane.GetPixelType(); view.padding = plane.GetPaddingX(); view.paddingReported = true;
         view.hasStride = plane.GetStride(view.stride);
         if (!view.data || !view.bytes || view.bytes > original.bytes - total
             || view.data != static_cast<const std::uint8_t*>(original.data) + total) break;
@@ -1029,25 +831,38 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     StereoReport report;
     report.first = rangeRejection; report.list = anomalies; report.sequence = frameSequence;
     const StereoPlan plan = planStereo(parts, profile, ace, report);
-    // Nothing is published only when every part is empty.
-    if (!plan.image.present && plan.range.kind == StereoRangeKind::None) return false;
     if (isCancelled(cancelled)) return false;
     applyFrameId(builder, capture);
+    bool retained = false;
+    if (!parts.originals.empty()) {
+        for (const auto& original : parts.originals)
+            retained = retainPylonPart(builder, original, capture, "component") || retained;
+    } else {
+        retained = retainPylonPart(builder, parts.intensity, capture, "intensity") || retained;
+        retained = retainPylonPart(builder, parts.range, capture, "range") || retained;
+        retained = retainPylonPart(builder, parts.disparity, capture, "disparity") || retained;
+    }
+    if (!plan.image.present && plan.range.kind == StereoRangeKind::None) return retained;
+    const auto imageSourceId = pylonPartId(parts.intensity, "intensity");
+    const auto rangeSourceId = pylonPartId(ace ? parts.disparity : parts.range, ace ? "disparity" : "range");
     std::optional<GraphicsFrameBuilder::Image> imageHandle, rawHandle;
     if (plan.image.present) {
-        imageHandle = addStereoImage(builder, plan.image, parts.intensity, "image", "Image", capture, frameSequence);
+        imageHandle = addStereoImage(builder, plan.image, parts.intensity, "image", "Image", imageSourceId, capture, frameSequence);
         imageHandle->descriptor().registration = GraphicsImageRegistration::Unregistered;
     }
     const auto& range = plan.range;
     const auto& part = ace ? parts.disparity : parts.range;
     std::optional<GraphicsFrameBuilder::Range> rangeHandle;
     if (range.kind == StereoRangeKind::Raw) {
-        rawHandle = addStereoImage(builder, range.raw, part, "range-raw", "Range", capture, frameSequence);
+        rawHandle = addStereoImage(builder, range.raw, part, "range-raw", "Range", rangeSourceId, capture, frameSequence);
     } else if (range.kind != StereoRangeKind::None) {
         GraphicsRangeChannel channels = GraphicsRangeChannel::XY | GraphicsRangeChannel::ValidMask;
         if (range.intensity) channels |= GraphicsRangeChannel::Intensity;
         if (range.rgb) channels |= GraphicsRangeChannel::Rgb;
         rangeHandle = builder.addRange("range", range.width, range.height, channels, "Range", "primary");
+        rangeHandle->descriptor().derivedFromSources.push_back({rangeSourceId, 0U});
+        if (range.intensity || range.rgb)
+            rangeHandle->descriptor().derivedFromSources.push_back({imageSourceId, 0U});
         CameraAdapterDetail::applyCapture(rangeHandle->capture(), capture);
     }
     if (isCancelled(cancelled)) return false;
@@ -1094,8 +909,7 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     const auto& intensityPart = parts.intensity;
     const auto sourceWidth = static_cast<int>(intensityPart.width);
     const auto sourceHeight = static_cast<int>(intensityPart.height);
-    const auto intensityStride = stereoStride(intensityPart,
-        intensityPart.width * stereoElementBytes(intensityPart.pixelType));
+    const auto intensityStride = plan.image.stride;
     if (range.intensity) {
         fillIntensity(intensityPart, intensityStride, sourceWidth, sourceHeight,
                       range.width, range.height, rangeHandle->intensity());
