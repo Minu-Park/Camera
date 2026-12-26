@@ -340,6 +340,41 @@ static void verifyBayer8FrameDelivery(const PylonGraphicsFrameAdapter& adapter)
     }
 }
 
+static void verifyYuv422FrameDelivery(const PylonGraphicsFrameAdapter& adapter)
+{
+    using Format = GraphicsImagePixelFormat;
+    for (const bool uyvy : {false, true}) {
+        const auto type = uyvy ? Pylon::PixelType_YUV422packed : Pylon::PixelType_YUV422_YUYV_Packed;
+        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(type));
+        for (const unsigned width : {2U, 3U}) {
+            auto image = Pylon::CPylonImage::Create(type, width, 2U, 4U);
+            std::size_t stride = 0U;
+            assert(image.GetStride(stride));
+            auto* bytes = static_cast<std::uint8_t*>(image.GetBuffer());
+            std::memset(bytes, 0x55, image.GetImageSize());
+            const std::array<std::uint8_t, 4> red = uyvy
+                ? std::array<std::uint8_t, 4>{90, 82, 240, 82}
+                : std::array<std::uint8_t, 4>{82, 90, 82, 240};
+            const std::array<std::uint8_t, 4> blue = uyvy
+                ? std::array<std::uint8_t, 4>{240, 41, 110, 41}
+                : std::array<std::uint8_t, 4>{41, 240, 41, 110};
+            std::memcpy(bytes, red.data(), red.size());
+            std::memcpy(bytes + stride, blue.data(), blue.size());
+            TrackedContextSource storage(GraphicsFrameContext::local());
+            std::optional<PylonImageRejection> diagnostic;
+            GraphicsFrameError error = GraphicsFrameError::None;
+            const auto frame = adapter.convertGraphicsImageFrame(
+                image, {}, storage, 104U, &diagnostic, &error);
+            assert(frame && frame->hasImage() && !diagnostic && error == GraphicsFrameError::None);
+            const auto& out = frame->images().front().payload;
+            assert(out.pixelFormat == (uyvy ? Format::YCbCr422_8_CbYCrY : Format::YCbCr422_8));
+            assert(out.width == 2 && out.height == 2 && out.stride == 4 && out.bitsPerPixel == 16);
+            assert(std::equal(red.begin(), red.end(), out.data()));
+            assert(std::equal(blue.begin(), blue.end(), out.data() + out.stride));
+        }
+    }
+}
+
 static void verifyWordAlignedBayerFrameDelivery(const PylonGraphicsFrameAdapter& adapter)
 {
     constexpr unsigned width = 6U, height = 4U, rowBytes = 2U * width;
@@ -561,6 +596,7 @@ int main()
     PylonGraphicsFrameAdapter adapter;
     verifyBayer8FrameDelivery(adapter);
     verifyWordAlignedBayerFrameDelivery(adapter);
+    verifyYuv422FrameDelivery(adapter);
     verifyPackedFrameDelivery(adapter);
     verifyCompanionRows(adapter);
     GraphicsLocalFrameContextSource localSource;
@@ -1465,9 +1501,8 @@ int main()
         assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG16));
         assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG10));
         assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG12));
-        // Separate color planes and subsampled colors stay on the copy path.
+        // Separate color planes stay on the copy path.
         assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_RGB8planar));
-        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_YUV422packed));
 
         FixedBufferFactory factory;
         std::array<std::uint8_t, 128> buf0{};
