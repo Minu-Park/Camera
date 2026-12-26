@@ -162,6 +162,8 @@ struct NativeFormat
     using Packing = GraphicsImagePacking;
     switch (pixelType)
     {
+    case Pylon::PixelType_YUV422packed: return {Format::YCbCr422_8_CbYCrY};
+    case Pylon::PixelType_YUV422_YUYV_Packed: return {Format::YCbCr422_8};
     case Pylon::PixelType_Mono10: return {Format::Mono16, Packing::Packed, 10U};
     case Pylon::PixelType_Mono12: return {Format::Mono16, Packing::Packed, 12U};
     case Pylon::PixelType_Mono16: return {Format::Mono16, Packing::Packed, 16U};
@@ -626,13 +628,16 @@ bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
         }
         recordImageRejection(rejection, evidence, PylonImageRejection::Reason::UnsupportedFormat);
     }
+    // The trailing unpaired sample cannot form a 4:2:2 macropixel. Keep the original source stride.
+    const bool cropped422 = !degenerate && GraphicsImageValidation::requiresEvenWidth(native.format) && imageWidth % 2U != 0U;
+    if (cropped422) --imageWidth;
     const auto rowBytes = GraphicsImageValidation::minimumRowBytes(
         native.format, native.packing, static_cast<int>(imageWidth));
     if (!rowBytes || rowBytes > intMax || imageHeight > kSizeMax / rowBytes) {
         return false;
     }
-    std::size_t inputStride = part.hasStride ? part.stride : rowBytes;
-    if (!part.hasStride && part.padding <= kSizeMax - rowBytes)
+    std::size_t inputStride = part.hasStride ? part.stride : rowBytes + (cropped422 ? 2U : 0U);
+    if (!part.hasStride && part.padding <= kSizeMax - inputStride)
         inputStride += part.padding;
     if (degenerate || inputStride == 0U) inputStride = rowBytes;
     // pylon knows no stride for an image whose rows do not end at a byte.
@@ -700,6 +705,7 @@ bool PylonGraphicsFrameAdapter::addDirectImageToBuilder(
     }
 
     const NativeFormat native = nativeFormat(pixelType);
+    if (GraphicsImageValidation::requiresEvenWidth(native.format) && width % 2U != 0U) return false;
     const std::size_t rowBytes = GraphicsImageValidation::minimumRowBytes(
         native.format, native.packing, static_cast<int>(width));
     if (rowBytes == 0U || rowBytes > kIntMax) return false;
