@@ -437,7 +437,7 @@ static void verifyPackedFrameDelivery(const PylonGraphicsFrameAdapter& adapter)
         assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(test.pylon));
         const unsigned storedBits = test.gigEPacked ? 12U : test.bits;
         // With 7 pixels in a row, a row of pylon does not end at a byte and the next one starts inside it.
-        for (const unsigned width : {8U, 7U}) {
+        for (const unsigned width : {8U, 7U, 1U}) {
             constexpr unsigned height = 4U;
             const unsigned rowBytes = (width * storedBits + 7U) / 8U;
             const auto codeAt = [&](unsigned index) { return ((1U << test.bits) - 1U) - 97U * index % 1000U; };

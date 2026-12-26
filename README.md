@@ -113,7 +113,9 @@ It copies only the image bytes, not SDK row padding, into frame-owned storage.
 GE can demosaic the declared pattern for display without replacing the raw frame.
 Bayer10 and Bayer12 also preserve the CFA. Images of 10 and 12 bits keep the storage
 of the camera: 16-bit words with the sample in the low bits, `p` without gaps, or
-`Packed` with two samples in three bytes. The frame says which one it is, and
+`Packed` with two samples in three bytes. Only an image whose rows start inside
+a byte, such as `Packed` with an odd width, is copied, because rows of a frame start
+at a byte. The frame says which one it is, and
 `GraphicsImage` consumers read each sample accordingly.
 
 ## Validation

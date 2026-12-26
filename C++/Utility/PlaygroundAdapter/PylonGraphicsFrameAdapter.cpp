@@ -204,36 +204,43 @@ struct NativeFormat
     }
 }
 
-/** Position of bit @p bit of sample @p index, counted from the lowest bit of the first byte. */
-[[nodiscard]] std::size_t sampleBit(const GraphicsImagePacking packing, const std::size_t bits,
-                                    const std::size_t index, const std::size_t bit) noexcept
-{
-    if (packing != GraphicsImagePacking::PackedPairs) return index * bits + bit;
-    // The outer bytes hold the high eight bits, the middle one the low bits of both samples.
-    const bool second = index % 2U != 0U;
-    const std::size_t lowBits = bits - 8U;
-    return index / 2U * 24U + (bit < lowBits ? (second ? 12U : 8U) + bit : (second ? 16U : 0U) + bit - lowBits);
-}
-
 /**
  * Writes rows that start at a byte from an image whose rows follow each other without gaps, so that a row may
- * start inside a byte. Cameras offer only widths whose rows fill their bytes; this keeps the values of any other.
+ * start inside a byte. Bytes that the source does not have become zero.
  */
 void copyContinuousRows(std::uint8_t* const destination, const std::size_t destinationStride,
                         const std::size_t width, const std::size_t height, const NativeFormat& native,
                         const void* const source, const std::size_t sourceBytes) noexcept
 {
-    const auto bits = static_cast<std::size_t>(GraphicsImageValidation::packedBitsPerPixel(native.format));
     const auto* const input = static_cast<const std::uint8_t*>(source);
-    std::memset(destination, 0, destinationStride * height);
-    for (std::size_t y = 0; y < height; ++y)
-        for (std::size_t x = 0; x < width; ++x)
-            for (std::size_t bit = 0; bit < bits; ++bit) {
-                const auto from = sampleBit(native.packing, bits, y * width + x, bit);
-                if (from / 8U >= sourceBytes || !((input[from / 8U] >> (from % 8U)) & 1U)) continue;
-                const auto to = sampleBit(native.packing, bits, x, bit);
-                destination[y * destinationStride + to / 8U] |= static_cast<std::uint8_t>(1U << (to % 8U));
+    const auto at = [=](const std::size_t index) { return index < sourceBytes ? unsigned{input[index]} : 0U; };
+    const auto rowBits = width * static_cast<std::size_t>(
+        GraphicsImageValidation::storedBitsPerPixel(native.format, native.packing));
+    const auto rowBytes = (rowBits + 7U) / 8U;
+    for (std::size_t y = 0; y < height; ++y) {
+        auto* const row = destination + y * destinationStride;
+        const auto firstBit = y * rowBits;
+        auto from = firstBit / 8U;
+        if (native.packing == GraphicsImagePacking::PackedPairs && firstBit % 24U != 0U) {
+            // The row starts with the second sample of a pair, so each pair of it takes a half of two others:
+            // the outer bytes hold the high bits, the halves of the middle one the low bits.
+            from = firstBit / 24U * 3U;
+            for (std::size_t to = 0; to < rowBytes; to += 3U, from += 3U) {
+                row[to] = static_cast<std::uint8_t>(at(from + 2U));
+                row[to + 1U] = static_cast<std::uint8_t>(at(from + 1U) >> 4U);
+                if (to + 2U >= rowBytes) break;
+                row[to + 1U] = static_cast<std::uint8_t>(row[to + 1U] | (at(from + 4U) & 0x0FU) << 4U);
+                row[to + 2U] = static_cast<std::uint8_t>(at(from + 3U));
             }
+        } else {
+            const auto shift = static_cast<unsigned>(firstBit % 8U);
+            for (std::size_t to = 0; to < rowBytes; ++to, ++from)
+                row[to] = static_cast<std::uint8_t>((at(from) | at(from + 1U) << 8U) >> shift);
+        }
+        // The rest of the last byte belongs to the next row.
+        if (rowBits % 8U != 0U) row[rowBytes - 1U] &= static_cast<std::uint8_t>((1U << (rowBits % 8U)) - 1U);
+        std::memset(row + rowBytes, 0, destinationStride - rowBytes);
+    }
 }
 
 [[nodiscard]] bool pylonStride(const Pylon::CPylonImage& image, int& stride,
