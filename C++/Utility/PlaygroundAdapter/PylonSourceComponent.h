@@ -5,6 +5,7 @@
 #include <pylon/PixelType.h>
 #include <GraphicsEngine/GraphicsFrame.h>
 
+#include <initializer_list>
 #include <optional>
 #include <limits>
 #include <string>
@@ -183,16 +184,35 @@ namespace CameraAdapterDetail {
 }
 
 inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampleComponentLayout& layout,
-                       const std::vector<GraphicsSamplePartSource>& parts, const CameraCaptureFacts& capture,
+                       const GraphicsSamplePartSource* parts, const std::size_t count,
+                       const CameraCaptureFacts& capture,
                        const std::optional<Pylon::EImageOrientation> orientation = std::nullopt,
                        const std::string_view id = "source-image", const std::string_view name = "Original Image")
 {
-    auto original = builder.addSourceComponent(id, layout, parts, name);
+    auto original = builder.addSourceComponent(id, layout, parts, count, name);
     CameraAdapterDetail::applyCapture(original.capture(), capture);
     if (orientation)
         original.capture().attributes.setInteger("Basler.pylon.ImageOrientation", static_cast<int>(*orientation));
 }
 
+// Common single-part captures use stack literal spans, not a heap vector.
+// The builder immediately copies these descriptors (not the source samples).
+inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampleComponentLayout& layout,
+                       const std::initializer_list<GraphicsSamplePartSource> parts,
+                       const CameraCaptureFacts& capture,
+                       const std::optional<Pylon::EImageOrientation> orientation = std::nullopt,
+                       const std::string_view id = "source-image", const std::string_view name = "Original Image")
+{
+    retainPylonSource(builder, layout, parts.begin(), parts.size(), capture, orientation, id, name);
+}
+
+inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampleComponentLayout& layout,
+                       const std::vector<GraphicsSamplePartSource>& parts, const CameraCaptureFacts& capture,
+                       const std::optional<Pylon::EImageOrientation> orientation = std::nullopt,
+                       const std::string_view id = "source-image", const std::string_view name = "Original Image")
+{
+    retainPylonSource(builder, layout, parts.data(), parts.size(), capture, orientation, id, name);
+}
 
 [[nodiscard]] inline CameraStereoPartView pylonPartView(
     const Pylon::CPylonDataComponent& original, const std::uint32_t ordinal)
@@ -216,10 +236,15 @@ inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampl
 }
 
 [[nodiscard]] inline bool retainPylonPart(GraphicsFrameBuilder& builder, const CameraStereoPartView& part,
-                                          const CameraCaptureFacts& capture, const std::string_view role)
+                                          const CameraCaptureFacts& capture, const std::string_view role,
+                                          bool* exactImageView = nullptr)
 {
+    if (exactImageView) *exactImageView = false;
     if (!part.data || !part.bytes) return false;
-    retainPylonSource(builder, pylonSourceLayout(part), {{part.data, part.bytes}}, capture,
+    const auto layout = pylonSourceLayout(part);
+    if (exactImageView)
+        *exactImageView = graphicsSourceCanAliasImage(layout, 0U, part.bytes);
+    retainPylonSource(builder, layout, {{part.data, part.bytes}}, capture,
                      part.orientation, pylonPartId(part, role), "Original component");
     return true;
 }

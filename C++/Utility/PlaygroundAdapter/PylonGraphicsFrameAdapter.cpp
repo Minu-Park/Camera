@@ -531,10 +531,10 @@ void fillRgb(const CameraStereoPartView& part, const std::size_t stride, const i
 
 [[nodiscard]] GraphicsFrameBuilder::Image addStereoImage(
     GraphicsFrameBuilder& builder, const StereoImagePlan& plan, const CameraStereoPartView& part,
-    const char* id, const char* label, const std::string_view sourceId,
+    const char* id, const char* label, const std::string_view sourceId, const bool exactImageView,
     const CameraCaptureFacts& capture, const std::uint64_t frameSequence)
 {
-    const bool alias = !plan.degenerate && graphicsSourceCanAliasImage(pylonSourceLayout(part), 0U, part.bytes);
+    const bool alias = !plan.degenerate && exactImageView;
     auto image = alias ? builder.addSourceImageView(id, sourceId, 0U, label, "primary")
         : builder.addImage(id, plan.width, plan.height, plan.format, label, "primary");
     if (!alias && part.data && part.bytes)
@@ -834,27 +834,33 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     if (isCancelled(cancelled)) return false;
     applyFrameId(builder, capture);
     bool retained = false;
+    bool intensityAlias = false, rangeAlias = false, disparityAlias = false;
     if (!parts.originals.empty()) {
-        for (const auto& original : parts.originals)
-            retained = retainPylonPart(builder, original, capture, "component") || retained;
+        for (const auto& original : parts.originals) {
+            bool exactImageView = false;
+            retained = retainPylonPart(builder, original, capture, "component", &exactImageView) || retained;
+            if (parts.intensity.IsValid() && original.index == parts.intensity.index) intensityAlias = exactImageView;
+            if (parts.range.IsValid() && original.index == parts.range.index) rangeAlias = exactImageView;
+            if (parts.disparity.IsValid() && original.index == parts.disparity.index) disparityAlias = exactImageView;
+        }
     } else {
-        retained = retainPylonPart(builder, parts.intensity, capture, "intensity") || retained;
-        retained = retainPylonPart(builder, parts.range, capture, "range") || retained;
-        retained = retainPylonPart(builder, parts.disparity, capture, "disparity") || retained;
+        retained = retainPylonPart(builder, parts.intensity, capture, "intensity", &intensityAlias) || retained;
+        retained = retainPylonPart(builder, parts.range, capture, "range", &rangeAlias) || retained;
+        retained = retainPylonPart(builder, parts.disparity, capture, "disparity", &disparityAlias) || retained;
     }
     if (!plan.image.present && plan.range.kind == StereoRangeKind::None) return retained;
     const auto imageSourceId = pylonPartId(parts.intensity, "intensity");
     const auto rangeSourceId = pylonPartId(ace ? parts.disparity : parts.range, ace ? "disparity" : "range");
     std::optional<GraphicsFrameBuilder::Image> imageHandle, rawHandle;
     if (plan.image.present) {
-        imageHandle = addStereoImage(builder, plan.image, parts.intensity, "image", "Image", imageSourceId, capture, frameSequence);
+        imageHandle = addStereoImage(builder, plan.image, parts.intensity, "image", "Image", imageSourceId, intensityAlias, capture, frameSequence);
         imageHandle->descriptor().registration = GraphicsImageRegistration::Unregistered;
     }
     const auto& range = plan.range;
     const auto& part = ace ? parts.disparity : parts.range;
     std::optional<GraphicsFrameBuilder::Range> rangeHandle;
     if (range.kind == StereoRangeKind::Raw) {
-        rawHandle = addStereoImage(builder, range.raw, part, "range-raw", "Range", rangeSourceId, capture, frameSequence);
+        rawHandle = addStereoImage(builder, range.raw, part, "range-raw", "Range", rangeSourceId, ace ? disparityAlias : rangeAlias, capture, frameSequence);
     } else if (range.kind != StereoRangeKind::None) {
         GraphicsRangeChannel channels = GraphicsRangeChannel::XY | GraphicsRangeChannel::ValidMask;
         if (range.intensity) channels |= GraphicsRangeChannel::Intensity;

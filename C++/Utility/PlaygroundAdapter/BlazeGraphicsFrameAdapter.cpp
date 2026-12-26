@@ -302,13 +302,19 @@ bool buildBlazeToBuilder(
     const auto intensitySourceId = CameraAdapterDetail::pylonPartId(intensityOriginal, "intensity");
     const auto confidenceSourceId = CameraAdapterDetail::pylonPartId(confidenceOriginal, "confidence");
     bool retained = false;
+    bool rangeAlias = false, intensityAlias = false, confidenceAlias = false;
     if (!source.originalParts.empty()) {
-        for (const auto& part : source.originalParts)
-            retained = CameraAdapterDetail::retainPylonPart(builder, part, facts, "component") || retained;
+        for (const auto& part : source.originalParts) {
+            bool exactImageView = false;
+            retained = CameraAdapterDetail::retainPylonPart(builder, part, facts, "component", &exactImageView) || retained;
+            if (rangeOriginal.valid && part.index == rangeOriginal.index) rangeAlias = exactImageView;
+            if (intensityOriginal.valid && part.index == intensityOriginal.index) intensityAlias = exactImageView;
+            if (confidenceOriginal.valid && part.index == confidenceOriginal.index) confidenceAlias = exactImageView;
+        }
     } else {
-        retained = CameraAdapterDetail::retainPylonPart(builder, rangeOriginal, facts, "range") || retained;
-        retained = CameraAdapterDetail::retainPylonPart(builder, intensityOriginal, facts, "intensity") || retained;
-        retained = CameraAdapterDetail::retainPylonPart(builder, confidenceOriginal, facts, "confidence") || retained;
+        retained = CameraAdapterDetail::retainPylonPart(builder, rangeOriginal, facts, "range", &rangeAlias) || retained;
+        retained = CameraAdapterDetail::retainPylonPart(builder, intensityOriginal, facts, "intensity", &intensityAlias) || retained;
+        retained = CameraAdapterDetail::retainPylonPart(builder, confidenceOriginal, facts, "confidence", &confidenceAlias) || retained;
     }
     const bool hasRange = source.coordinates && source.coordinateReadableBytes != 0U && !source.rangeAsImage;
     const bool rawRangeImage = source.rangeAsImage && source.rawRange.data && source.rawRange.readableBytes
@@ -437,10 +443,10 @@ bool buildBlazeToBuilder(
 
     auto addScalarImage = [&](const BlazeScalarSource& scalar, const BlazeImagePlan& plan,
                               const CameraStereoPartView& original, const std::string_view sourceId,
-                              const char* id, const char* label) {
+                              const bool exactImageView, const char* id, const char* label) {
         const bool alias = original.width == static_cast<std::size_t>(plan.width)
             && original.height == static_cast<std::size_t>(plan.height)
-            && graphicsSourceCanAliasImage(CameraAdapterDetail::pylonSourceLayout(original), 0U, original.bytes);
+            && exactImageView;
         auto image = alias ? builder.addSourceImageView(id, sourceId, 0U, label, "primary")
             : builder.addImage(id, plan.width, plan.height, plan.format, label, "primary");
         if (!alias) image.descriptor().derivedFromSources.push_back({std::string(sourceId), 0U});
@@ -452,11 +458,11 @@ bool buildBlazeToBuilder(
     };
     std::optional<GraphicsFrameBuilder::Image> intensityHandle, confidenceHandle, rawHandle;
     if (intensityPresent) intensityHandle = addScalarImage(source.intensity, intensityLayout, intensityOriginal,
-        intensitySourceId, "image", "Intensity");
+        intensitySourceId, intensityAlias, "image", "Intensity");
     if (confidenceImage) confidenceHandle = addScalarImage(source.confidence, confidenceLayout, confidenceOriginal,
-        confidenceSourceId, "confidence", "Confidence");
+        confidenceSourceId, confidenceAlias, "confidence", "Confidence");
     if (rawRangeImage) rawHandle = addScalarImage(source.rawRange, rawRangeLayout, rangeOriginal,
-        rangeSourceId, "range-raw", "Range");
+        rangeSourceId, rangeAlias, "range-raw", "Range");
     std::optional<GraphicsFrameBuilder::Range> rangeHandle;
     if (hasRange) {
         rangeHandle = builder.addRange("range", source.width, source.height, channels, "Range", "primary");
