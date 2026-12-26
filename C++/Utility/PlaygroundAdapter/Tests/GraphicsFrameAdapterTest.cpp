@@ -328,15 +328,17 @@ static void verifyBayer8FrameDelivery(const PylonGraphicsFrameAdapter& adapter)
         assert(!diagnostic);
         assert(graphicsImagePixelFormatInfo(out.pixelFormat).cfa == test.cfa);
         assert(out.sourceFormat == static_cast<int>(test.pylon) && out.frameSequence == 101U);
-        assert(out.width == side && out.height == side && out.bitsPerPixel == 8 && out.stride == side);
-        assert(storage.calls == 1U && storage.requestedBytes == side * side);
-        assert(out.pixels.size() == side * side && out.data() != bytes);
+        assert(out.width == side && out.height == side && out.bitsPerPixel == 8 && out.stride == static_cast<int>(stride));
+        assert(storage.calls == 1U && storage.requestedBytes == image.GetImageSize());
+        const auto& original = delivered->sourceComponents().front().payload.partBytes[0];
+        assert(out.pixels.size() == image.GetImageSize() && out.data() != bytes && out.data() == original.data());
+        assert(std::memcmp(original.data(), bytes, original.size()) == 0);
 
         // Reusing the pylon buffer must not change the frame-owned CFA bytes.
         std::memset(bytes, 0, image.GetImageSize());
         for (unsigned y = 0; y < side; ++y)
             for (unsigned x = 0; x < side; ++x)
-                assert(out.data()[y * side + x] == test.tile[(y % 2U) * 2U + x % 2U]);
+                assert(out.data()[y * stride + x] == test.tile[(y % 2U) * 2U + x % 2U]);
     }
 }
 
@@ -417,14 +419,16 @@ static void verifyWordAlignedBayerFrameDelivery(const PylonGraphicsFrameAdapter&
         assert(graphicsImagePixelFormatInfo(out.pixelFormat).componentBits == test.bits);
         assert(out.packing == GraphicsImagePacking::LowBits);
         assert(out.sourceFormat == static_cast<int>(test.pylon) && out.frameSequence == 102U);
-        assert(out.width == width && out.height == height && out.stride == rowBytes && out.bitsPerPixel == 16);
-        assert(storage.calls == 1U && storage.requestedBytes == rowBytes * height);
-        assert(out.pixels.size() == rowBytes * height && out.data() != bytes);
+        assert(out.width == width && out.height == height && out.stride == static_cast<int>(stride) && out.bitsPerPixel == 16);
+        assert(storage.calls == 1U && storage.requestedBytes == image.GetImageSize());
+        const auto& original = delivered->sourceComponents().front().payload.partBytes[0];
+        assert(out.pixels.size() == image.GetImageSize() && out.data() != bytes && out.data() == original.data());
+        assert(std::memcmp(original.data(), bytes, original.size()) == 0);
         std::memset(bytes, 0, image.GetImageSize());
         for (unsigned y = 0; y < height; ++y)
             for (unsigned x = 0; x < width; ++x) {
                 std::uint16_t word = 0U;
-                std::memcpy(&word, out.data() + y * rowBytes + 2U * x, sizeof(word));
+                std::memcpy(&word, out.data() + y * stride + 2U * x, sizeof(word));
                 assert(word == wordAt(x, y));
             }
     }
@@ -496,7 +500,15 @@ static void verifyPackedFrameDelivery(const PylonGraphicsFrameAdapter& adapter)
             assert(out.sourceFormat == static_cast<int>(test.pylon) && out.bitsPerPixel == static_cast<int>(storedBits));
             assert(out.width == static_cast<int>(width) && out.height == static_cast<int>(height));
             assert(out.stride == static_cast<int>(rowBytes));
-            assert(storage.calls == 1U && storage.requestedBytes == expected.size());
+            const auto& original = delivered->sourceComponents().front().payload.partBytes[0];
+            assert(std::memcmp(original.data(), bytes, image.GetImageSize()) == 0);
+            assert(storage.calls == 1U);
+            if (delivered->images().front().descriptor.sampleAliases.empty()) {
+                assert(storage.requestedBytes >= original.size() + expected.size());
+                assert(out.data() != original.data() && delivered->images().front().descriptor.derivedFromSources.size() == 1U);
+            } else {
+                assert(storage.requestedBytes == original.size() && out.data() == original.data());
+            }
             assert(std::memcmp(out.data(), expected.data(), expected.size()) == 0);
 
             // A missing byte is reported, and the rows before it stay as they are.
@@ -567,10 +579,19 @@ static void verifyCompanionRows(const PylonGraphicsFrameAdapter& pylon)
                 assert(image.descriptor.registration == GraphicsImageRegistration::RegisteredToRange);
                 assert(image.descriptor.registeredResourceId == frame->ranges().front().descriptor.id);
             }
-            assert(image.payload.width == 2 && image.payload.height == 2 && image.payload.stride == 4);
+            assert(image.payload.width == 2 && image.payload.height == 2);
             assert(image.payload.pixelFormat == GraphicsImagePixelFormat::Mono16 && image.payload.frameSequence == 301U);
-            assert(image.payload.data() && image.payload.pixels.size() == sizeof(row.expected));
-            assert(std::memcmp(image.payload.data(), row.expected, sizeof(row.expected)) == 0);
+            assert(image.payload.data());
+            if (!row.reason) {
+                assert(image.payload.stride == static_cast<int>(row.stride));
+                assert(image.payload.pixels.size() == row.readable);
+                assert(image.descriptor.sampleAliases.size() == 1U);
+                for (std::size_t y = 0U; y < 2U; ++y)
+                    assert(std::memcmp(image.payload.data() + y * row.stride, row.expected + y * 4U, 4U) == 0);
+            } else {
+                assert(image.payload.stride == 4 && image.payload.pixels.size() == sizeof(row.expected));
+                assert(std::memcmp(image.payload.data(), row.expected, sizeof(row.expected)) == 0);
+            }
             assert(anomalies.count == (row.reason ? 1U : 0U));
             if (row.reason) assert(anomalies.entries[0].reason == *row.reason && anomalies.entries[0].affectedPart == 1U);
         }
@@ -833,6 +854,60 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     std::puts("Camera normal Stereo XYZ/disparity and blaze XYZ source-lineage fixtures: PASS");
 }
 
+template<typename MakeFrame>
+static void reportCanonicalWarmAllocations(const char* name, MakeFrame&& makeFrame)
+{
+    auto allocator = std::make_shared<UncountedLocalBacking>();
+    auto pool = GraphicsFrameContentPool::create(8U);
+    TrackedContextSource tracked(GraphicsFrameContext(allocator, pool));
+    for (int i = 0; i < 10; ++i) {
+        const auto frame = makeFrame(tracked, i);
+        assert(frame && frame->hasSourceComponents());
+    }
+    gNewCount.store(0U, std::memory_order_relaxed);
+    gCountNew.store(true, std::memory_order_release);
+    for (int i = 0; i < 100; ++i) {
+        const auto frame = makeFrame(tracked, i);
+        assert(frame && frame->hasSourceComponents());
+    }
+    gCountNew.store(false, std::memory_order_release);
+    std::printf("%s ordinary warm metadata operator-new calls excluding backing allocator: %zu/100 frames\n",
+        name, gNewCount.load(std::memory_order_acquire));
+}
+
+static void measureCanonicalWarmNormalAllocations(const PylonGraphicsFrameAdapter& adapter)
+{
+    auto mono = Pylon::CPylonImage::Create(Pylon::PixelType_Mono8, 2U, 2U);
+    const std::uint8_t codes[] = {1,2,3,4};
+    std::memcpy(mono.GetBuffer(), codes, sizeof(codes));
+    reportCanonicalWarmAllocations("Camera 2D", [&](GraphicsFrameContextSource& storage, int index) {
+        return adapter.convertGraphicsImageFrame(mono, {}, storage, index);
+    });
+    const float xyz[] = {1,2,3, 4,5,6, 7,8,9, 10,11,12};
+    const std::uint16_t intensity[] = {100,200,300,400};
+    const std::uint16_t confidence[] = {7,8,9,10};
+    CameraStereoParts stereo;
+    stereo.range = {xyz, sizeof(xyz), 2U, 2U, 24U, 0U, Pylon::PixelType_Coord3D_ABC32f, 0U, true, true};
+    stereo.intensity = {intensity, sizeof(intensity), 2U, 2U, 4U, 0U, Pylon::PixelType_Mono16, 1U, true, true};
+    PylonScene3DProfile profile;
+    profile.family = PylonScene3DProfile::DeviceFamily::StereoMini;
+    reportCanonicalWarmAllocations("Camera StereoMini", [&](GraphicsFrameContextSource& storage, int index) {
+        return adapter.convertStereoParts(stereo, profile, storage, index);
+    });
+    BlazeRangeSource blaze;
+    blaze.coordinates = reinterpret_cast<const std::uint8_t*>(xyz);
+    blaze.coordinateStride = 24U; blaze.coordinateReadableBytes = sizeof(xyz);
+    blaze.width = blaze.height = 2;
+    blaze.intensity = {reinterpret_cast<const std::uint8_t*>(intensity), 4U, Pylon::PixelType_Mono16,
+        sizeof(intensity), 2, 2, 1U};
+    blaze.confidence = {reinterpret_cast<const std::uint8_t*>(confidence), 4U, Pylon::PixelType_Confidence16,
+        sizeof(confidence), 2, 2, 2U};
+    blaze.hasIntensity = blaze.hasConfidence = true;
+    reportCanonicalWarmAllocations("Camera blaze", [&](GraphicsFrameContextSource& storage, int index) {
+        return BlazeGraphicsFrameAdapter{}.convertSource(blaze, storage, index);
+    });
+}
+
 int main(int argc, char** argv)
 {
     Pylon::PylonAutoInitTerm autoInit;
@@ -843,6 +918,11 @@ int main(int argc, char** argv)
 
     if (argc == 2 && std::strcmp(argv[1], "--source-multipart") == 0) {
         verifyCanonicalMultipartSources(PylonGraphicsFrameAdapter{});
+        return 0;
+    }
+
+    if (argc == 2 && std::strcmp(argv[1], "--source-allocation-counts") == 0) {
+        measureCanonicalWarmNormalAllocations(PylonGraphicsFrameAdapter{});
         return 0;
     }
 
@@ -933,7 +1013,7 @@ int main(int argc, char** argv)
         assert(retained && retained->hasImage() && !rejection.has_value());
     }
 
-    // The pylon converter path keeps its bytes and shifts Mono16 back by the source bit depth.
+    // Standard Mono12 now retains its own low-bit word interpretation and original codes.
     Pylon::CPylonImage mono12 = Pylon::CPylonImage::Create(Pylon::PixelType_Mono12, 2U, 2U);
     std::size_t mono12Stride = 0U;
     assert(mono12.GetStride(mono12Stride));
@@ -945,7 +1025,7 @@ int main(int argc, char** argv)
     assert(shiftedFrame);
     const GraphicsImage& shifted = shiftedFrame->images().front().payload;
     assert(shifted.isValid());
-    assert(shifted.pixelFormat == GraphicsImagePixelFormat::Mono16);
+    assert(shifted.pixelFormat == GraphicsImagePixelFormat::Mono12 && shifted.packing == GraphicsImagePacking::LowBits);
     assert(shifted.declaredMonoSourceBits == 12U);
     assert(shifted.frameSequence == 7U);
     std::uint16_t topLeft = 0U;
@@ -986,7 +1066,9 @@ int main(int argc, char** argv)
         GraphicsFrameError error = GraphicsFrameError::None;
         auto converted = adapter.convertGraphicsImageFrame(planar, {}, tracked, 90U, nullptr, &error);
         assert(converted && converted->hasImage());
-        assert(tracked.calls == 1U && tracked.requestedBytes == 12U);
+        assert(tracked.calls == 1U && tracked.requestedBytes == 24U);
+        assert(converted->sourceComponents().front().payload.partBytes.size() == 3U);
+        assert(converted->images().front().descriptor.derivedFromSources.size() == 1U);
         assert(converted->images().front().payload.data()[0] == 30U);
         tracked.error = GraphicsFrameError::NoReadyCredit;
         error = GraphicsFrameError::None;
