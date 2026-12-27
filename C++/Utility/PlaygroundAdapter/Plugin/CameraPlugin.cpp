@@ -468,9 +468,9 @@ private:
                 added = _adapter.addDirectImageToBuilder(
                     result, builder, facts, sequence, &rejection, &_cancelled);
                 if (!added) {
-                    // Converted, packed, or non-direct 2D layout: build on the same fixed-buffer
-                    // builder so GraphicsEngine places it in ordinary frame memory with one copy
-                    // and deliver() still returns bufferIndex through reuse().
+                    // Converted, packed, or non-direct 2D layout: use the same fixed-buffer
+                    // builder so GraphicsEngine owns fallback placement, with original and
+                    // independently interpreted samples; deliver() still returns bufferIndex.
                     Pylon::CPylonImage image;
                     image.AttachGrabResultBuffer(result);
                     added = _adapter.convertGraphicsImageToBuilder(

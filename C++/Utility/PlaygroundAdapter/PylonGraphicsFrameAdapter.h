@@ -42,6 +42,14 @@ public:
         std::optional<PylonImageRejection>* rejection = nullptr,
         const std::atomic<bool>* cancelled = nullptr) const;
 
+    /** Adds a reported 2D image already in a fixed buffer; no SDK result ownership is acquired. */
+    [[nodiscard]] bool addDirectImageViewToBuilder(
+        const CameraStereoPartView& part,
+        GraphicsFrameBuilder& builder,
+        const CameraCaptureFacts& capture = {},
+        std::uint64_t frameSequence = 0U,
+        const std::atomic<bool>* cancelled = nullptr) const;
+
     /** Adds one converted 2D pylon image to @p builder. */
     [[nodiscard]] bool convertGraphicsImageToBuilder(
         const Pylon::CPylonImage& image,

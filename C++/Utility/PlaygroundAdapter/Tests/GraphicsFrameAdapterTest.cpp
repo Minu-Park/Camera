@@ -392,6 +392,98 @@ static void verifyDirectAliasLayouts()
     assert(!canAliasSourceImage(planarImage));
 }
 
+class FixedTestSource final : public GraphicsFrameContextSource
+{
+public:
+    explicit FixedTestSource(std::size_t cap) : m_storage(cap, 0x00U), m_alloc(std::make_shared<Alloc>(m_storage.data(), cap)) {}
+    std::uint8_t* data() noexcept { return m_storage.data(); }
+    std::size_t size() const noexcept { return m_storage.size(); }
+private:
+    class Ref final : public graphics_frame_detail::GraphicsAllocation
+    {
+    public:
+        Ref(std::byte* p, std::size_t n) noexcept
+            : GraphicsAllocation(p, n, graphics_frame_detail::GraphicsAllocationOrigin::Managed, 0U,
+                                 graphics_frame_detail::GraphicsAllocationState::Writable) {}
+        void destroy() noexcept override { delete this; }
+    };
+    class Alloc final : public graphics_frame_detail::GraphicsFrameAllocator
+    {
+    public:
+        Alloc(std::uint8_t* p, std::size_t n) noexcept : m_p(p), m_n(n) {}
+        GraphicsResult<graphics_frame_detail::GraphicsAllocationSlice> allocate(std::size_t b, std::size_t) noexcept override
+        {
+            if (b > m_n) return GraphicsFrameError::Capacity;
+            return graphics_frame_detail::GraphicsAllocationSlice{
+                graphics_frame_detail::GraphicsAllocationRef::adoptNew(new Ref(reinterpret_cast<std::byte*>(m_p), m_n)), 0U, b};
+        }
+        std::uint8_t* m_p;
+        std::size_t m_n;
+    };
+    GraphicsResult<graphics_frame_detail::GraphicsFrameContext> beginFrame(std::size_t b) noexcept override
+    {
+        return b <= m_storage.size()
+            ? GraphicsResult<graphics_frame_detail::GraphicsFrameContext>(graphics_frame_detail::GraphicsFrameContext(m_alloc, m_pool))
+            : GraphicsResult<graphics_frame_detail::GraphicsFrameContext>(GraphicsFrameError::Capacity);
+    }
+    std::shared_ptr<graphics_frame_detail::GraphicsFrameContentPool> contentPool() const noexcept override { return m_pool; }
+    std::size_t fixedBufferBytes() const noexcept override { return m_storage.size(); }
+    std::vector<std::uint8_t> m_storage;
+    std::shared_ptr<Alloc> m_alloc;
+    std::shared_ptr<graphics_frame_detail::GraphicsFrameContentPool> m_pool = graphics_frame_detail::GraphicsFrameContentPool::create(4U);
+};
+// The real direct builder entry takes the same ordinary view extracted from a
+// successful 2D grab. Use the existing fixed storage stand-in, without a camera.
+static void verifyYuv422DirectDelivery(const PylonGraphicsFrameAdapter& adapter)
+{
+    using Format = GraphicsImagePixelFormat;
+    for (const bool uyvy : {false, true}) {
+        const auto type = uyvy ? Pylon::PixelType_YUV422packed : Pylon::PixelType_YUV422_YUYV_Packed;
+        for (const auto padding : {0U, 4U}) {
+            auto input = Pylon::CPylonImage::Create(type, 2U, 2U, padding);
+            std::size_t stride = 0;
+            assert(input.GetStride(stride) && stride == 4U + padding);
+            assert(input.GetImageSize() == stride * 2U && !canAliasSourceImage(input));
+            FixedTestSource fixed(input.GetImageSize());
+            std::vector<std::uint8_t> expected(input.GetImageSize(), 0x55U);
+            const std::array<std::uint8_t, 4> red = uyvy
+                ? std::array<std::uint8_t, 4>{90, 82, 240, 82}
+                : std::array<std::uint8_t, 4>{82, 90, 82, 240};
+            const std::array<std::uint8_t, 4> blue = uyvy
+                ? std::array<std::uint8_t, 4>{240, 41, 110, 41}
+                : std::array<std::uint8_t, 4>{41, 240, 41, 110};
+            std::copy(red.begin(), red.end(), expected.begin());
+            std::copy(blue.begin(), blue.end(), expected.begin() + stride);
+            std::copy(expected.begin(), expected.end(), fixed.data());
+            CameraStereoPartView part;
+            part.valid = true; part.data = fixed.data(); part.bytes = expected.size();
+            part.width = input.GetWidth(); part.height = input.GetHeight(); part.pixelType = input.GetPixelType();
+            part.hasStride = input.GetStride(part.stride); part.padding = input.GetPaddingX();
+            part.paddingReported = true; part.orientation = input.GetOrientation();
+            GraphicsFrameBuilder builder(fixed);
+            assert(adapter.addDirectImageViewToBuilder(part, builder, {}, 106U));
+            const auto published = builder.publish();
+            assert(published && published.value().sourceComponents().size() == 1U
+                && published.value().images().size() == 1U);
+            const auto& original = published.value().sourceComponents().front();
+            const auto& image = published.value().images().front();
+            assert(original.payload.layout.format && original.payload.layout.format->code == static_cast<std::uint32_t>(type));
+            assert(original.payload.layout.format->vendorAuthority == "Basler.pylon.EPixelType");
+            assert(original.payload.layout.parts.front().rowStartBit(1U) == stride * 8U);
+            assert(original.payload.partBytes.size() == 1U && original.payload.partBytes.front().size() == expected.size());
+            assert(original.payload.partBytes.front().data() == fixed.data());
+            assert(image.payload.data() == fixed.data() && image.payload.pixels.size() == expected.size());
+            assert(image.payload.width == 2 && image.payload.height == 2 && image.payload.stride == static_cast<int>(stride));
+            assert(image.payload.pixelFormat == (uyvy ? Format::YCbCr422_8_CbYCrY : Format::YCbCr422_8));
+            assert(image.descriptor.sampleAliases.empty() && image.descriptor.derivedFromSources.size() == 1U);
+            assert(image.descriptor.derivedFromSources.front().sourceComponentId == original.descriptor.id);
+            assert(image.descriptor.derivedFromSources.front().partIndex == 0U);
+            assert(std::equal(expected.begin(), expected.end(), original.payload.partBytes.front().data()));
+            assert(std::equal(expected.begin(), expected.end(), image.payload.data()));
+        }
+    }
+}
+
 static void verifyYuv422FrameDelivery(const PylonGraphicsFrameAdapter& adapter)
 {
     using Format = GraphicsImagePixelFormat;
@@ -412,6 +504,19 @@ static void verifyYuv422FrameDelivery(const PylonGraphicsFrameAdapter& adapter)
                 : std::array<std::uint8_t, 4>{41, 240, 41, 110};
             std::memcpy(bytes, red.data(), red.size());
             std::memcpy(bytes + stride, blue.data(), blue.size());
+            if (width % 2U != 0U) {
+                // A legitimate odd-width pylon image remains on the copied
+                // fitting path; the new fixed view must not admit it.
+                FixedTestSource fixed(image.GetImageSize());
+                std::memcpy(fixed.data(), bytes, image.GetImageSize());
+                CameraStereoPartView odd;
+                odd.valid = true; odd.data = fixed.data(); odd.bytes = image.GetImageSize();
+                odd.width = image.GetWidth(); odd.height = image.GetHeight(); odd.pixelType = type;
+                odd.hasStride = image.GetStride(odd.stride); odd.padding = image.GetPaddingX();
+                odd.paddingReported = true; odd.orientation = image.GetOrientation();
+                GraphicsFrameBuilder fixedBuilder(fixed);
+                assert(!adapter.addDirectImageViewToBuilder(odd, fixedBuilder));
+            }
             TrackedContextSource storage(GraphicsFrameContext::local());
             std::optional<PylonImageRejection> diagnostic;
             GraphicsFrameError error = GraphicsFrameError::None;
@@ -1302,6 +1407,7 @@ int main(int argc, char** argv)
         verifyDirectAliasLayouts();
         verifyCanonicalImageSources(adapter);
         verifyYuv422FrameDelivery(adapter);
+        verifyYuv422DirectDelivery(adapter);
         verifyPackedFrameDelivery(adapter, true);
         return 0;
     }
@@ -1352,6 +1458,7 @@ int main(int argc, char** argv)
     verifyBayer8FrameDelivery(adapter);
     verifyWordAlignedBayerFrameDelivery(adapter);
     verifyYuv422FrameDelivery(adapter);
+    verifyYuv422DirectDelivery(adapter);
     verifyPackedFrameDelivery(adapter, normalOnly);
     verifyCompanionRows(adapter, normalOnly);
     GraphicsLocalFrameContextSource localSource;
@@ -2329,46 +2436,6 @@ int main(int argc, char** argv)
 
         // A Stereo 3D intensity image part lying aligned inside a fixed buffer stays in place
         // while a non-direct 2D format (RGB8planar) on the same fixed-buffer builder falls back cleanly.
-        class FixedTestSource final : public GraphicsFrameContextSource
-        {
-        public:
-            explicit FixedTestSource(std::size_t cap) : m_storage(cap, 0x00U), m_alloc(std::make_shared<Alloc>(m_storage.data(), cap)) {}
-            std::uint8_t* data() noexcept { return m_storage.data(); }
-            std::size_t size() const noexcept { return m_storage.size(); }
-        private:
-            class Ref final : public graphics_frame_detail::GraphicsAllocation
-            {
-            public:
-                Ref(std::byte* p, std::size_t n) noexcept
-                    : GraphicsAllocation(p, n, graphics_frame_detail::GraphicsAllocationOrigin::Managed, 0U,
-                                         graphics_frame_detail::GraphicsAllocationState::Writable) {}
-                void destroy() noexcept override { delete this; }
-            };
-            class Alloc final : public graphics_frame_detail::GraphicsFrameAllocator
-            {
-            public:
-                Alloc(std::uint8_t* p, std::size_t n) noexcept : m_p(p), m_n(n) {}
-                GraphicsResult<graphics_frame_detail::GraphicsAllocationSlice> allocate(std::size_t b, std::size_t) noexcept override
-                {
-                    if (b > m_n) return GraphicsFrameError::Capacity;
-                    return graphics_frame_detail::GraphicsAllocationSlice{
-                        graphics_frame_detail::GraphicsAllocationRef::adoptNew(new Ref(reinterpret_cast<std::byte*>(m_p), m_n)), 0U, b};
-                }
-                std::uint8_t* m_p;
-                std::size_t m_n;
-            };
-            GraphicsResult<graphics_frame_detail::GraphicsFrameContext> beginFrame(std::size_t b) noexcept override
-            {
-                return b <= m_storage.size()
-                    ? GraphicsResult<graphics_frame_detail::GraphicsFrameContext>(graphics_frame_detail::GraphicsFrameContext(m_alloc, m_pool))
-                    : GraphicsResult<graphics_frame_detail::GraphicsFrameContext>(GraphicsFrameError::Capacity);
-            }
-            std::shared_ptr<graphics_frame_detail::GraphicsFrameContentPool> contentPool() const noexcept override { return m_pool; }
-            std::size_t fixedBufferBytes() const noexcept override { return m_storage.size(); }
-            std::vector<std::uint8_t> m_storage;
-            std::shared_ptr<Alloc> m_alloc;
-            std::shared_ptr<graphics_frame_detail::GraphicsFrameContentPool> m_pool = graphics_frame_detail::GraphicsFrameContentPool::create(4U);
-        };
         FixedTestSource fixed3d(256U);
         for (std::size_t i = 0U; i < 16U; ++i) fixed3d.data()[i] = static_cast<std::uint8_t>(0x40U + i);
         CameraStereoParts parts;
