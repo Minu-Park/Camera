@@ -286,8 +286,10 @@ inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampl
 
 [[nodiscard]] inline std::string pylonPartId(const CameraStereoPartView& part, const std::string_view role)
 {
+    // No ordinal was reported: use a compact local role key, never an
+    // invented part ID. Known ordinal-based keys are unchanged.
     if (part.index == (std::numeric_limits<std::uint32_t>::max)())
-        return "source-" + std::string(role);
+        return "src-" + std::string(role);
     return "source-part-" + std::to_string(part.index);
 }
 
