@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "PylonGraphicsFrameAdapter.h"
+#include "PylonSourceComponent.h"
 #include "FixedBufferFactory.h"
 
 using GraphicsAllocation = graphics_frame_detail::GraphicsAllocation;
@@ -342,14 +343,63 @@ static void verifyBayer8FrameDelivery(const PylonGraphicsFrameAdapter& adapter)
     }
 }
 
+// Exercise the same layout description and exact-view predicate as
+// addDirectImageToBuilder, using the actual reported geometry of a normal
+// in-memory pylon image (no camera or transport required).
+static bool canAliasSourceImage(const Pylon::CPylonImage& image)
+{
+    CameraStereoPartView part;
+    part.valid = true;
+    part.data = image.GetBuffer();
+    part.bytes = image.GetImageSize();
+    part.width = image.GetWidth();
+    part.height = image.GetHeight();
+    part.pixelType = image.GetPixelType();
+    part.padding = image.GetPaddingX();
+    part.paddingReported = true;
+    part.hasStride = image.GetStride(part.stride);
+    bool exact = false;
+    CameraAdapterDetail::PylonSourceLayoutScratch scratch;
+    scratch.with(part, [&](const auto& layout) {
+        exact = graphicsSourceCanAliasImage(layout, 0U, part.bytes);
+    });
+    return exact;
+}
+
+static void verifyDirectAliasLayouts()
+{
+    for (const auto type : {
+             Pylon::PixelType_Mono8,
+             Pylon::PixelType_Mono10,
+             Pylon::PixelType_Mono12,
+             Pylon::PixelType_Mono16,
+             Pylon::PixelType_RGB8packed,
+             Pylon::PixelType_BGR8packed,
+             Pylon::PixelType_RGBA8packed,
+             Pylon::PixelType_BGRA8packed,
+             Pylon::PixelType_BayerRG8,
+             Pylon::PixelType_BayerRG16,
+             Pylon::PixelType_BayerRG10,
+             Pylon::PixelType_BayerRG12,
+         }) {
+        for (const unsigned padding : {0U, 4U}) {
+            const auto image = Pylon::CPylonImage::Create(type, 4U, 2U, padding);
+            assert(canAliasSourceImage(image));
+        }
+    }
+    // Separate color planes stay on the copy path.
+    const auto planarImage = Pylon::CPylonImage::Create(Pylon::PixelType_RGB8planar, 4U, 2U);
+    assert(!canAliasSourceImage(planarImage));
+}
+
 static void verifyYuv422FrameDelivery(const PylonGraphicsFrameAdapter& adapter)
 {
     using Format = GraphicsImagePixelFormat;
     for (const bool uyvy : {false, true}) {
         const auto type = uyvy ? Pylon::PixelType_YUV422packed : Pylon::PixelType_YUV422_YUYV_Packed;
-        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(type));
         for (const unsigned width : {2U, 3U}) {
             auto image = Pylon::CPylonImage::Create(type, width, 2U, 4U);
+            assert(!canAliasSourceImage(image));
             std::size_t stride = 0U;
             assert(image.GetStride(stride));
             auto* bytes = static_cast<std::uint8_t*>(image.GetBuffer());
@@ -473,7 +523,6 @@ static void verifyPackedFrameDelivery(const PylonGraphicsFrameAdapter& adapter, 
             }
     };
     for (const auto& test : cases) {
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(test.pylon));
         const unsigned storedBits = test.gigEPacked ? 12U : test.bits;
         // With 7 pixels in a row, a row of pylon does not end at a byte and the next one starts inside it.
         for (const unsigned width : {8U, 7U, 1U}) {
@@ -481,6 +530,8 @@ static void verifyPackedFrameDelivery(const PylonGraphicsFrameAdapter& adapter, 
             const unsigned rowBytes = (width * storedBits + 7U) / 8U;
             const auto codeAt = [&](unsigned index) { return ((1U << test.bits) - 1U) - 97U * index % 1000U; };
             auto image = Pylon::CPylonImage::Create(test.pylon, width, height);
+            const bool exact = canAliasSourceImage(image);
+            assert(exact == ((width * storedBits) % 8U == 0U));
             auto* const bytes = static_cast<std::uint8_t*>(image.GetBuffer());
             assert(image.GetImageSize() == (width * height * storedBits + 7U) / 8U);
             std::memset(bytes, 0, image.GetImageSize());
@@ -503,7 +554,8 @@ static void verifyPackedFrameDelivery(const PylonGraphicsFrameAdapter& adapter, 
             const auto& original = delivered->sourceComponents().front().payload.partBytes[0];
             assert(std::memcmp(original.data(), bytes, image.GetImageSize()) == 0);
             assert(storage.calls == 1U);
-            if (delivered->images().front().descriptor.sampleAliases.empty()) {
+            assert(delivered->images().front().descriptor.sampleAliases.empty() == !exact);
+            if (!exact) {
                 assert(storage.requestedBytes >= original.size() + expected.size());
                 assert(out.data() != original.data() && delivered->images().front().descriptor.derivedFromSources.size() == 1U);
             } else {
@@ -694,8 +746,8 @@ static void verifyCanonicalImageSources(const PylonGraphicsFrameAdapter& adapter
             GraphicsImagePacking::PackedPairs, GraphicsFormatAuthority::GigEVision, 0x010c0006U},
     };
     for (const auto& test : exact) {
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(test.pylon));
         auto input = Pylon::CPylonImage::Create(test.pylon, 4U, 2U);
+        assert(canAliasSourceImage(input));
         auto* bytes = static_cast<std::uint8_t*>(input.GetBuffer());
         for (std::size_t n = 0; n < input.GetImageSize(); ++n)
             bytes[n] = static_cast<std::uint8_t>((n & 1U) ? 0x05U : 0x12U);
@@ -1245,6 +1297,14 @@ static void measureCanonicalWarmNormalAllocations(const PylonGraphicsFrameAdapte
 int main(int argc, char** argv)
 {
     Pylon::PylonAutoInitTerm autoInit;
+    if (argc == 2 && std::strcmp(argv[1], "--direct-layout") == 0) {
+        const PylonGraphicsFrameAdapter adapter;
+        verifyDirectAliasLayouts();
+        verifyCanonicalImageSources(adapter);
+        verifyYuv422FrameDelivery(adapter);
+        verifyPackedFrameDelivery(adapter, true);
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--source-bottom-up") == 0) {
         verifyBottomUpSourceRows(PylonGraphicsFrameAdapter{});
         return 0;
@@ -2217,23 +2277,9 @@ int main(int argc, char** argv)
         assert(capture.time.clock == GraphicsClock::None);
     }
 
-    // Fixed-buffer direct format selection and IBufferFactory invariants.
+    // Fixed-buffer direct layout selection and IBufferFactory invariants.
+    verifyDirectAliasLayouts();
     {
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono8));
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono10));
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono12));
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_Mono16));
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_RGB8packed));
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BGR8packed));
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_RGBA8packed));
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BGRA8packed));
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG8));
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG16));
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG10));
-        assert(PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_BayerRG12));
-        // Separate color planes stay on the copy path.
-        assert(!PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(Pylon::PixelType_RGB8planar));
-
         FixedBufferFactory factory;
         std::array<std::uint8_t, 128> buf0{};
         std::array<std::uint8_t, 128> buf1{};

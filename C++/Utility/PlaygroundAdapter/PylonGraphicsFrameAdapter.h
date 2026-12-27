@@ -30,9 +30,6 @@ struct CameraStereoParts {
 class PylonGraphicsFrameAdapter final
 {
 public:
-    /** @brief True when @p pixelType matches GraphicsFrame's exact layout for zero-copy fixed buffers. */
-    [[nodiscard]] static bool supportsDirectFixedBuffer(Pylon::EPixelType pixelType) noexcept;
-
     /**
      * @brief Adds one 2D grab result already residing in a fixed buffer directly to @p builder without copying.
      * @return False when the grab result does not match a direct zero-copy layout (caller may fall back to copy).

@@ -676,22 +676,6 @@ bool PylonGraphicsFrameAdapter::convertImageViewToBuilder(
     return !isCancelled(cancelled);
 }
 
-bool PylonGraphicsFrameAdapter::supportsDirectFixedBuffer(const Pylon::EPixelType pixelType) noexcept
-{
-    // Type capability only. Each actual result must still prove its exact
-    // extent, row layout and length before it is declared on the builder.
-    try {
-        CameraStereoPartView sample;
-        sample.width = 4U; sample.height = 2U; sample.pixelType = pixelType;
-        sample.hasStride = Pylon::ComputeStride(sample.stride, pixelType, 4U);
-        sample.bytes = Pylon::ComputeBufferSize(pixelType, 4U, 2U);
-        if (!sample.bytes || !sample.hasStride) return false;
-        return graphicsSourceCanAliasImage(pylonSourceLayout(sample), 0U, sample.bytes);
-    } catch (...) {
-        return false;
-    }
-}
-
 bool PylonGraphicsFrameAdapter::addDirectImageToBuilder(
     const Pylon::CGrabResultPtr& result,
     GraphicsFrameBuilder& builder,
