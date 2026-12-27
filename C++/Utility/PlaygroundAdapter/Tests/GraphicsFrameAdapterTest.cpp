@@ -1138,7 +1138,7 @@ static void verifyStereoSelectionAdmission(const PylonGraphicsFrameAdapter& adap
 }
 
 template<typename MakeFrame>
-static void reportCanonicalWarmAllocations(const char* name, MakeFrame&& makeFrame)
+static std::size_t reportCanonicalWarmAllocations(const char* name, MakeFrame&& makeFrame)
 {
     auto allocator = std::make_shared<UncountedLocalBacking>();
     auto pool = GraphicsFrameContentPool::create(8U);
@@ -1154,8 +1154,11 @@ static void reportCanonicalWarmAllocations(const char* name, MakeFrame&& makeFra
         assert(frame && frame->hasSourceComponents());
     }
     gCountNew.store(false, std::memory_order_release);
+    const auto count = gNewCount.load(std::memory_order_acquire);
     std::printf("%s ordinary warm metadata operator-new calls excluding backing allocator: %zu/100 frames\n",
-        name, gNewCount.load(std::memory_order_acquire));
+        name, count);
+    std::fflush(stdout);
+    return count;
 }
 
 static void measureCanonicalWarmNormalAllocations(const PylonGraphicsFrameAdapter& adapter)
@@ -1190,6 +1193,53 @@ static void measureCanonicalWarmNormalAllocations(const PylonGraphicsFrameAdapte
     reportCanonicalWarmAllocations("Camera blaze", [&](GraphicsFrameContextSource& storage, int index) {
         return blazeAdapter.convertSource(blaze, storage, index);
     });
+    // Ordinary legacy neutral callers may not report auxiliary ordinals or
+    // extents. Their local role IDs must stay distinct without inventing an
+    // ordinal, and the same retained bytes/typed lineage must stay warm.
+    auto fallback = blaze;
+    fallback.intensity.partIndex = fallback.confidence.partIndex = (std::numeric_limits<std::uint32_t>::max)();
+    fallback.intensity.width = fallback.intensity.height = 0;
+    fallback.confidence.width = fallback.confidence.height = 0;
+    const auto fallbackCalls = reportCanonicalWarmAllocations("Camera blaze unreported part IDs",
+        [&](TrackedContextSource& storage, int index) {
+            const auto before = storage.calls;
+            const auto frame = blazeAdapter.convertSource(fallback, storage, index);
+            assert(frame && storage.calls == before + 1U);
+            const auto originals = frame->sourceComponents();
+            assert(originals.size() == 3U && frame->images().size() == 1U && frame->ranges().size() == 1U);
+            const auto& rangeSource = originals[0];
+            const auto& intensitySource = originals[1];
+            const auto& confidenceSource = originals[2];
+            assert(rangeSource.descriptor.id == "source-part-0");
+            assert(!intensitySource.descriptor.id.empty() && !confidenceSource.descriptor.id.empty()
+                && intensitySource.descriptor.id != confidenceSource.descriptor.id);
+            assert(rangeSource.payload.layout.parts[0].source.partId == 0U);
+            assert(!intensitySource.payload.layout.parts[0].source.partId && !confidenceSource.payload.layout.parts[0].source.partId);
+            assert(intensitySource.payload.layout.format && confidenceSource.payload.layout.format);
+            assert(intensitySource.payload.layout.format->code == static_cast<std::uint32_t>(Pylon::PixelType_Mono16));
+            assert(confidenceSource.payload.layout.format->code == static_cast<std::uint32_t>(Pylon::PixelType_Confidence16));
+            const auto& image = frame->images().front();
+            assert(image.descriptor.sampleAliases.size() == 1U);
+            assert(image.descriptor.sampleAliases[0].sourceComponentId == intensitySource.descriptor.id);
+            assert(image.payload.data() == intensitySource.payload.partBytes[0].data());
+            const auto& range = frame->ranges().front();
+            const auto& sources = range.descriptor.derivedFromSources;
+            assert(sources.size() == 3U && sources[0].sourceComponentId == rangeSource.descriptor.id
+                && sources[1].sourceComponentId == intensitySource.descriptor.id
+                && sources[2].sourceComponentId == confidenceSource.descriptor.id);
+            assert(range.payload.intensity[0] == intensity[0] && range.payload.confidence[0] == confidence[0]);
+            assert(rangeSource.payload.partBytes[0].size() == sizeof(xyz)
+                && intensitySource.payload.partBytes[0].size() == sizeof(intensity)
+                && confidenceSource.payload.partBytes[0].size() == sizeof(confidence));
+            assert(rangeSource.payload.partBytes[0].allocation() == range.payload.zValues.allocation()
+                && intensitySource.payload.partBytes[0].allocation() == range.payload.zValues.allocation()
+                && confidenceSource.payload.partBytes[0].allocation() == range.payload.zValues.allocation());
+            assert(std::memcmp(rangeSource.payload.partBytes[0].data(), xyz, sizeof(xyz)) == 0);
+            assert(std::memcmp(intensitySource.payload.partBytes[0].data(), intensity, sizeof(intensity)) == 0);
+            assert(std::memcmp(confidenceSource.payload.partBytes[0].data(), confidence, sizeof(confidence)) == 0);
+            return frame;
+        });
+    assert(fallbackCalls == 0U);
 }
 
 int main(int argc, char** argv)
