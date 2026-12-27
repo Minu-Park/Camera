@@ -1,6 +1,7 @@
 #include <Playground/DevicePlugin.h>
 
 #include "Camera.h"
+#include "CameraGrabDiagnostics.h"
 #include "CameraParameters.h"
 #include "CameraSystem.h"
 #include "PylonAssemblyRejection.h"
@@ -169,12 +170,19 @@ public:
     {
         _stopping.store(false, std::memory_order_release);
         _cancelled.store(false, std::memory_order_release);
-        _finishedHandled.store(false, std::memory_order_release);
-        _mode.store(mode == CaptureMode::Single ? 1 : 0, std::memory_order_release);
+        // Both callbacks are confined to one grab worker, and their terminal
+        // state must not be reset by a later start.
+        const auto notifications = std::make_shared<CameraGrabDiagnostics::RunNotifications>(
+            mode == CaptureMode::Single);
         const auto started = _camera->startAcquisition(
             mode == CaptureMode::Single ? CameraAcquisitionAction::Single : CameraAcquisitionAction::Live,
-            [this](const std::size_t delivered, const bool, const std::string& reason) {
-                onGrabFinished(delivered, reason);
+            [this, notifications](const std::size_t delivered, const bool, const std::string& reason) {
+                notifications->finished(grabNotificationsCancelled(), delivered, [&] {
+                    captureFailed(reason.empty() ? "Camera grabbing stopped." : reason);
+                });
+            },
+            [this, notifications](const std::string& reason) {
+                notifications->frameFailure(grabNotificationsCancelled(), [&] { frameFailed(reason); });
             });
         if (!started.started)
             throw DeviceError(started.reason.empty() ? "Camera acquisition did not start." : started.reason);
@@ -558,12 +566,10 @@ private:
         }
     }
 
-    void onGrabFinished(const std::size_t delivered, const std::string& reason)
+    bool grabNotificationsCancelled() const noexcept
     {
-        if (_closed.load(std::memory_order_acquire) || _stopping.load(std::memory_order_acquire)) return;
-        if (_mode.load(std::memory_order_acquire) == 1 && delivered > 0) return;
-        if (_finishedHandled.exchange(true, std::memory_order_acq_rel)) return;
-        captureFailed(reason.empty() ? "Camera grabbing stopped." : reason);
+        return _closed.load(std::memory_order_acquire) || _stopping.load(std::memory_order_acquire)
+            || _cancelled.load(std::memory_order_acquire);
     }
 
     std::shared_ptr<CameraSystem> _system;
@@ -579,8 +585,6 @@ private:
     std::atomic<bool> _closed{false};
     std::atomic<bool> _stopping{false};
     std::atomic<bool> _cancelled{false};
-    std::atomic<bool> _finishedHandled{false};
-    std::atomic<int> _mode{0};
 };
 
 class BaslerPlugin final : public DevicePlugin
