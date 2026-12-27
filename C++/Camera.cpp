@@ -743,7 +743,8 @@ void Camera::forgetTimestampTickFrequency() noexcept
     _ticksPerSecond.store(0, std::memory_order_release);
 }
 
-bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& reason){
+bool Camera::grab(const size_t frames, GrabRunFinished finished, GrabFrameFailed frameFailed,
+                  std::string& reason){
     CameraFixedBufferHooks fixedHooks;
     std::shared_ptr<FixedBufferFactory> fixedFactory;
     auto cleanupFixed = [&] {
@@ -829,16 +830,65 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
         if (!fixedFactory) startGrabbing(nullptr, minimumBuffers);
 
         _isRunning.store(true, std::memory_order_release);
-        _frameTarget.store(frames, std::memory_order_release);
         _frameSeq.store(0, std::memory_order_release);
 
-        _thread = std::thread([this, finished = std::move(finished),
+        _thread = std::thread([this, frames, finished = std::move(finished),
+                               frameFailed = std::move(frameFailed),
                                fixedFactory = std::move(fixedFactory),
                                fixedHooks = std::move(fixedHooks)]() mutable {
             std::size_t slowCallbackCount = 0;
-            std::size_t delivered = 0;
-            std::size_t failedResults = 0;
+            CameraGrabDiagnostics::RunProgress progress(frames);
             std::string failureReason;
+            bool terminalFrameFailure = false;
+            const auto notifyFrameFailure = [&](const std::string& cause) {
+                if (!frameFailed) return;
+                try {
+                    frameFailed(cause);
+                } catch (...) {
+                    CameraSystem::syslog("Grab frame-failure callback failed.", true);
+                }
+            };
+            const auto reportFrameFailure = [&](const std::string& cause) {
+                const bool terminal = progress.failedFrame();
+                _runFailed.store(progress.failed(), std::memory_order_relaxed);
+                if (CameraGrabDiagnostics::shouldReportFailure(progress.diagnosticEvents())) {
+                    const auto cameraName = getConnectedCameraName();
+                    CameraSystem::syslog(cause + " camera="
+                        + (cameraName.empty() ? "<unknown>" : cameraName)
+                        + " failureCount=" + std::to_string(progress.diagnosticEvents()) + ".", true);
+                }
+                if (terminal) {
+                    failureReason = cause;
+                    terminalFrameFailure = true;
+                } else {
+                    notifyFrameFailure(cause);
+                }
+                return terminal;
+            };
+            // Separate SDK container acquisition from consumer callback dispatch.
+            // A callback exception is not another failed SDK frame.
+            const auto dispatchContainer = [&](const CGrabResultPtr& result, const std::size_t seq,
+                                               const CameraCaptureFacts& facts) -> std::optional<std::string> {
+                bool containerReady = false;
+                try {
+                    auto container = result->GetDataContainer();
+                    containerReady = true;
+                    // Producer data exists; whether a consumer accepts/publishes it
+                    // is independently accounted by that consumer.
+                    _runDelivered.fetch_add(1, std::memory_order_relaxed);
+                    dispatchCallbacks(_grab3DCallbackMutex, _grab3DCallbacks, container, seq, facts);
+                } catch (const GenericException& e) {
+                    if (!containerReady) return std::string("GetDataContainer failed: ") + e.GetDescription();
+                    CameraSystem::syslog(std::string("3D consumer callback failed: ") + e.GetDescription(), true);
+                } catch (const std::exception& e) {
+                    if (!containerReady) return std::string("GetDataContainer failed: ") + e.what();
+                    CameraSystem::syslog(std::string("3D consumer callback failed: ") + e.what(), true);
+                } catch (...) {
+                    if (!containerReady) return "GetDataContainer failed with an unknown exception.";
+                    CameraSystem::syslog("3D consumer callback failed with an unknown exception.", true);
+                }
+                return std::nullopt;
+            };
             try{
                 CGrabResultPtr grabResult;
 
@@ -846,16 +896,17 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                     if(_currentCamera.RetrieveResult(1000, grabResult, Pylon::TimeoutHandling_Return)){
                         if(grabResult->GrabSucceeded()){
                             auto seq = _frameSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
-                            _runDelivered.fetch_add(1, std::memory_order_relaxed);
                             auto captureFacts = captureFactsFromGrabResult(grabResult);
                             captureFacts.camera = _identity;
                             captureFacts.ticksPerSecond = _ticksPerSecond.load(std::memory_order_acquire);
                             const auto callbackStarted = std::chrono::steady_clock::now();
+                            std::optional<std::string> containerFailure;
                             if(fixedFactory && fixedHooks.deliver){
                                 const auto index = static_cast<std::size_t>(grabResult->GetBufferContext());
                                 const bool matchesFixed = index < fixedFactory->size()
                                     && fixedFactory->addressOf(index) == grabResult->GetBuffer();
                                 if (matchesFixed) {
+                                    _runDelivered.fetch_add(1, std::memory_order_relaxed);
                                     // Retain BEFORE deliver so a synchronous reuse(index) inside deliver finds it.
                                     fixedFactory->retainInFlight(index, grabResult);
                                     bool handedOff = false;
@@ -868,38 +919,26 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                                     grabResult.Release();
                                     if (!handedOff) fixedFactory->releaseBuffer(index);
                                 } else if(_streamKind.load(std::memory_order_acquire) == StreamKind::MultiPart3D){
-                                    try{
-                                        auto container = grabResult->GetDataContainer();
-                                        dispatchCallbacks(_grab3DCallbackMutex, _grab3DCallbacks, container, seq, captureFacts);
-                                    }catch(const GenericException &e){
-                                        CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.GetDescription(), true);
-                                    }catch(const std::exception &e){
-                                        CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.what(), true);
-                                    }catch(...){
-                                        CameraSystem::syslog("GetDataContainer failed with an unknown exception.", true);
-                                    }
+                                    containerFailure = dispatchContainer(grabResult, seq, captureFacts);
                                 } else {
                                     CPylonImage image;
                                     image.AttachGrabResultBuffer(grabResult);
+                                    _runDelivered.fetch_add(1, std::memory_order_relaxed);
                                     dispatchCallbacks(_grabCallbackMutex, _grabCallbacks, image, seq, captureFacts);
                                 }
                             }else if(_streamKind.load(std::memory_order_acquire) == StreamKind::MultiPart3D){
-                                try{
-                                    auto container = grabResult->GetDataContainer();
-                                    dispatchCallbacks(_grab3DCallbackMutex, _grab3DCallbacks, container, seq, captureFacts);
-                                }catch(const GenericException &e){
-                                    CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.GetDescription(), true);
-                                }catch(const std::exception &e){
-                                    CameraSystem::syslog(std::string("GetDataContainer failed: ") + e.what(), true);
-                                }catch(...){
-                                    CameraSystem::syslog("GetDataContainer failed with an unknown exception.", true);
-                                }
+                                containerFailure = dispatchContainer(grabResult, seq, captureFacts);
                             }else{
                                 CPylonImage image;
                                 image.AttachGrabResultBuffer(grabResult);
+                                _runDelivered.fetch_add(1, std::memory_order_relaxed);
                                 dispatchCallbacks(_grabCallbackMutex, _grabCallbacks, image, seq, captureFacts);
                             }
 
+                            if (containerFailure) {
+                                if (reportFrameFailure(*containerFailure)) break;
+                                continue;
+                            }
                             const auto callbackTime = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 std::chrono::steady_clock::now() - callbackStarted);
                             if(callbackTime >= std::chrono::milliseconds(500)){
@@ -911,36 +950,25 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                                 }
                             }
 
-                            ++delivered;
-
-                            auto target = _frameTarget.load(std::memory_order_acquire);
-                            if(target !=0 && delivered >= target){
+                            const bool targetReached = progress.deliveredFrame();
+                            if(targetReached){
                                 _isRunning.store(false, std::memory_order_release);
                                 break;
                             }
                         } else {
-                            ++failedResults;
-                            _runFailed.fetch_add(1, std::memory_order_relaxed);
-                            if (CameraGrabDiagnostics::shouldReportFailure(failedResults)) {
-                                const auto cameraName = getConnectedCameraName();
-                                const auto errorDescription = grabResult->GetErrorDescription();
-                                CameraSystem::syslog(
-                                    "Incomplete grab result camera="
-                                        + (cameraName.empty() ? "<unknown>" : cameraName)
-                                        + " errorCode=" + std::to_string(grabResult->GetErrorCode())
-                                        + " description=" + std::string(errorDescription.c_str())
-                                        + " failureCount=" + std::to_string(failedResults) + ".",
-                                    true);
-                            }
+                            const auto errorDescription = grabResult->GetErrorDescription();
+                            if (reportFrameFailure("Incomplete grab result errorCode="
+                                + std::to_string(grabResult->GetErrorCode())
+                                + " description=" + std::string(errorDescription.c_str()))) break;
                         }
                     } else {
-                        ++failedResults;
-                        if (CameraGrabDiagnostics::shouldReportFailure(failedResults)) {
+                        progress.noResult();
+                        if (CameraGrabDiagnostics::shouldReportFailure(progress.diagnosticEvents())) {
                             const auto cameraName = getConnectedCameraName();
                             CameraSystem::syslog(
                                 "Grab result timeout/no result camera="
                                     + (cameraName.empty() ? "<unknown>" : cameraName)
-                                    + " failureCount=" + std::to_string(failedResults) + ".",
+                                    + " failureCount=" + std::to_string(progress.diagnosticEvents()) + ".",
                                 true);
                         }
                     }
@@ -955,8 +983,7 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                 failureReason = "Unknown exception in Camera::grab thread.";
                 CameraSystem::syslog("Unknown exception in Camera::grab thread.", true);
             }
-            const bool targetReached = _frameTarget.load(std::memory_order_acquire) != 0
-                && delivered >= _frameTarget.load(std::memory_order_acquire);
+            const bool targetReached = progress.targetReached();
             const bool stoppedByRequest = targetReached || !_isRunning.load(std::memory_order_acquire);
             if(failureReason.empty() && !stoppedByRequest){
                 failureReason = "Camera stopped grabbing.";
@@ -981,9 +1008,12 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, std::string& re
                 }
                 fixedFactory.reset();
             }
+            // Single reports a returned failed result only after the vendor
+            // grab and fixed-buffer ownership have been cleaned up.
+            if (terminalFrameFailure) notifyFrameFailure(failureReason);
             if (finished) {
                 try {
-                    finished(delivered, stoppedByRequest, failureReason);
+                    finished(progress.delivered(), stoppedByRequest, failureReason);
                 } catch (...) {
                     CameraSystem::syslog("Grab completion callback failed.", true);
                 }
@@ -1023,6 +1053,12 @@ CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction ac
 
 CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction action, GrabRunFinished finished)
 {
+    return startAcquisition(action, std::move(finished), {});
+}
+
+CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction action, GrabRunFinished finished,
+                                               GrabFrameFailed frameFailed)
+{
     CameraAcquisitionStart result;
     if (!isOpened()) {
         result.reason = "Camera is disconnected.";
@@ -1044,7 +1080,7 @@ CameraAcquisitionStart Camera::startAcquisition(const CameraAcquisitionAction ac
 
     const size_t frames = action == CameraAcquisitionAction::Single ? 1U : 0U;
     std::string refusal;
-    if (!grab(frames, std::move(finished), refusal)) {
+    if (!grab(frames, std::move(finished), std::move(frameFailed), refusal)) {
         result.reason = refusal.empty() ? "Camera acquisition did not start."
                                         : "Camera acquisition did not start: " + refusal;
         return result;

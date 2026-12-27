@@ -180,6 +180,8 @@ public:
     std::vector<CameraDeviceDescriptor> deviceCatalog(bool refresh) const;
     /** @brief Reports one grab worker ending, why it ended, and whether a stop was requested. */
     using GrabRunFinished = std::function<void(std::size_t delivered, bool stoppedByRequest, const std::string& reason)>;
+    /** @brief Reports one failed returned frame, not a receive timeout or consumer rejection. */
+    using GrabFrameFailed = std::function<void(const std::string& reason)>;
     /** @brief Receives a physical-removal notification with the connected camera name. */
     using DeviceRemovedCallback = std::function<void(const std::string& cameraName)>;
     /**
@@ -246,6 +248,10 @@ public:
      * @param finished Called once on the grab worker; may be empty. A refused start does not call it.
      */
     CameraAcquisitionStart startAcquisition(CameraAcquisitionAction action, GrabRunFinished finished);
+    /** Also reports failed returned frames from the same grab worker. Single
+     * reports its failed result after native cleanup and before finished. */
+    CameraAcquisitionStart startAcquisition(CameraAcquisitionAction action, GrabRunFinished finished,
+                                           GrabFrameFailed frameFailed);
     /** @brief Copies cached Single availability without an SDK wait. */
     [[nodiscard]] CameraAcquisitionCapabilities acquisitionCapabilities() const;
     /** @brief Refreshes the cached Single availability through the existing feature admission. */
@@ -339,7 +345,6 @@ private:
     std::atomic<size_t> _nextRemovedCallbackId{1};
 
     std::atomic<size_t> _frameSeq{0};
-    std::atomic<size_t> _frameTarget{0};
     std::atomic<size_t> _grabErrorCount{0};
     std::atomic<std::uint64_t> _runDelivered{0};
     std::atomic<std::uint64_t> _runFailed{0};
@@ -358,10 +363,11 @@ private:
      * @brief Arms pylon acquisition after the caller has applied AcquisitionMode.
      * @param frames Number of frames to deliver, or zero for continuous mode.
      * @param finished Called once on the grab worker with the delivered count.
+     * @param frameFailed Called for a failed returned frame; Single reports after native cleanup.
      * @param reason Receives why pylon refused the start.
      * @return `true` when the grab worker started.
      */
-    bool grab(size_t frames, GrabRunFinished finished, std::string& reason);
+    bool grab(size_t frames, GrabRunFinished finished, GrabFrameFailed frameFailed, std::string& reason);
     /**
      * @brief Reads once per start what frames need and the camera does not send with them.
      * @return `false` while disconnected.
