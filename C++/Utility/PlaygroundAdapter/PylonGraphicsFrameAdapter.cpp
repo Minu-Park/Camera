@@ -272,6 +272,29 @@ GraphicsFrameBuilder::Image addPylonAlias(GraphicsFrameBuilder& builder, const C
 }
 
 
+// pylon documents these two interleaved orders. Their color interpretation is
+// the existing derived display, not an exact standardized source alias.
+[[nodiscard]] bool interleavedYuv422(const Pylon::EPixelType type) noexcept
+{
+    return type == Pylon::PixelType_YUV422packed || type == Pylon::PixelType_YUV422_YUYV_Packed;
+}
+
+[[nodiscard]] std::optional<GraphicsImageSource> completeYuv422Image(const CameraStereoPartView& part)
+{
+    if (!interleavedYuv422(part.pixelType) || part.orientation != Pylon::ImageOrientation_TopDown
+        || !part.width || part.width > kIntMax || part.width % 2U != 0U
+        || !part.height || part.height > kIntMax || !part.hasStride || !part.paddingReported
+        || !part.stride || part.stride > kIntMax) return std::nullopt;
+    const auto native = nativeFormat(part.pixelType);
+    const auto row = GraphicsImageValidation::minimumRowBytes(native.format, native.packing,
+                                                             static_cast<int>(part.width));
+    if (!row || row > part.stride || part.stride - row != part.padding
+        || part.height > kSizeMax / part.stride || part.bytes != part.stride * part.height)
+        return std::nullopt;
+    return GraphicsImageSource{part.data, static_cast<int>(part.width), static_cast<int>(part.height),
+        native.format, static_cast<int>(part.stride), part.bytes};
+}
+
 /** Collects every Stereo part anomaly of one frame: the first one and the bounded per-frame list. */
 struct StereoReport
 {
@@ -694,17 +717,47 @@ bool PylonGraphicsFrameAdapter::addDirectImageToBuilder(
     part.hasStride = result->GetStride(part.stride); part.paddingReported = true;
     if (!part.data || !part.bytes || part.bytes > result->GetBufferSize() || !part.width || !part.height)
         return false;
+    // The successful 2D grab result exposes an IImage view of its own bytes.
+    // Read its reported orientation for the new derived YUV direct case.
+    if (interleavedYuv422(part.pixelType))
+        part.orientation = static_cast<const Pylon::IImage&>(result).GetOrientation();
+    (void)rejection;
+    return addDirectImageViewToBuilder(part, builder, capture, frameSequence, cancelled);
+}
+
+bool PylonGraphicsFrameAdapter::addDirectImageViewToBuilder(
+    const CameraStereoPartView& part,
+    GraphicsFrameBuilder& builder,
+    const CameraCaptureFacts& capture,
+    const std::uint64_t frameSequence,
+    const std::atomic<bool>* cancelled) const
+{
+    if (!part.valid || !part.data || !part.bytes || !part.width || !part.height
+        || isCancelled(cancelled) || part.orientation == Pylon::ImageOrientation_BottomUp) return false;
+    const auto yuvImage = completeYuv422Image(part);
     bool exactImageView = false;
     _sourceLayout.with(part, [&](const auto& layout) {
         exactImageView = graphicsSourceCanAliasImage(layout, 0U, part.bytes);
-        if (exactImageView) {
+        if (exactImageView || yuvImage) {
             applyFrameId(builder, capture);
-            retainPylonSource(builder, layout, {{part.data, part.bytes}}, capture);
+            retainPylonSource(builder, layout, {{part.data, part.bytes}}, capture, part.orientation);
         }
     });
-    if (!exactImageView) return false;
-    addPylonAlias(builder, part, capture, frameSequence);
-    (void)rejection;
+    if (exactImageView) {
+        addPylonAlias(builder, part, capture, frameSequence);
+    } else if (yuvImage) {
+        // GE can place both views in the fixed receive buffer without clearing
+        // the original padding. Preserve the existing YUV display mapping and
+        // record provenance, not a claim of exact standardized color semantics.
+        auto image = builder.addImage("image", *yuvImage, "Image");
+        image.descriptor().derivedFromSources.push_back({"source-image", 0U});
+        image->bitsPerPixel = GraphicsImageValidation::storedBitsPerPixel(image->pixelFormat, image->packing);
+        image->sourceFormat = static_cast<int>(part.pixelType);
+        image->frameSequence = frameSequence;
+        CameraAdapterDetail::applyCapture(image.capture(), capture);
+    } else {
+        return false;
+    }
     return !isCancelled(cancelled);
 }
 
