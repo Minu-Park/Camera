@@ -24,6 +24,11 @@
 // where the refusal shows, because pylon first stops the camera again. These tests pin that the
 // start tells the reason of pylon and that the same connection captures again once the camera
 // stops: a refused StartGrabbing() leaves the parameters locked, AcquisitionMode among them.
+// A returned failed result is different again: Single ends at once with pylon's reason and
+// delivers nothing, while Live counts each failed result and keeps grabbing. The emulator forces
+// such results with ForceFailedBufferCount/ForceFailedBuffer. Live runs software-triggered below,
+// one trigger at a time, so pylon returns exactly one result per trigger and the counts are exact
+// instead of depending on LatestImageOnly skipping results in free-running Live.
 
 namespace {
 
@@ -45,6 +50,63 @@ void captureLive(Camera& camera)
     // The CTest timeout ends a run in which no frame arrives.
     while (camera.runtimeDiagnostics().delivered < 2)
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
+}
+
+void setEnumFeature(Camera& camera, const char* name, const char* value)
+{
+    bool applied = false;
+    const bool accessed = camera.accessFeatures([&](GenApi::INodeMap& map, std::uint64_t) {
+        auto* node = map.GetNode(name);
+        if (!node || !GenApi::IsAvailable(node) || !GenApi::IsWritable(node)) return;
+        GenApi::CEnumerationPtr(node)->FromString(GenICam::gcstring(value));
+        applied = true;
+    });
+    assert(accessed && applied);
+}
+
+void executeCommandFeature(Camera& camera, const char* name)
+{
+    bool applied = false;
+    const bool accessed = camera.accessFeatures([&](GenApi::INodeMap& map, std::uint64_t) {
+        auto* node = map.GetNode(name);
+        if (!node || !GenApi::IsAvailable(node) || !GenApi::IsWritable(node)) return;
+        GenApi::CCommandPtr(node)->Execute();
+        applied = true;
+    });
+    assert(accessed && applied);
+}
+
+/// Sends one software trigger. The start returns before the camera waits for a trigger, and a
+/// trigger that comes earlier is lost, so the camera is asked first.
+void sendSoftwareTrigger(Camera& camera)
+{
+    setEnumFeature(camera, "AcquisitionStatusSelector", "FrameTriggerWait");
+    // The CTest timeout ends a run in which the camera never waits for a trigger.
+    for (bool waiting = false; !waiting;) {
+        const bool accessed = camera.accessFeatures([&](GenApi::INodeMap& map, std::uint64_t) {
+            waiting = GenApi::CBooleanPtr(map.GetNode("AcquisitionStatus"))->GetValue();
+        });
+        assert(accessed);
+        if (!waiting) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    executeCommandFeature(camera, "TriggerSoftware");
+}
+
+/// Arms the next @p count returned buffers to fail, before any grabbing starts.
+void forceFailedBuffers(Camera& camera, const std::int64_t count)
+{
+    bool applied = false;
+    const bool accessed = camera.accessFeatures([&](GenApi::INodeMap& map, std::uint64_t) {
+        auto* countNode = map.GetNode("ForceFailedBufferCount");
+        auto* commandNode = map.GetNode("ForceFailedBuffer");
+        if (!countNode || !commandNode || !GenApi::IsAvailable(countNode) || !GenApi::IsAvailable(commandNode)
+            || !GenApi::IsWritable(countNode) || !GenApi::IsWritable(commandNode))
+            return;
+        GenApi::CIntegerPtr(countNode)->SetValue(count);
+        GenApi::CCommandPtr(commandNode)->Execute();
+        applied = true;
+    });
+    assert(accessed && applied);
 }
 
 } // namespace
@@ -111,6 +173,139 @@ int main()
     refuseStop.store(false);
     captureLive(camera);
     camera.stop();
+
+    // Incomplete grab results on the emulator, before any fixed-buffer hooks are set. The
+    // callbacks run on the grab worker, so the state they touch is mutex-protected or atomic.
+    {
+        std::mutex incompleteMutex;
+        std::vector<std::string> failureReasons;
+        int eventSequence = 0;
+        int failureSequence = 0;
+        int finishedSequence = 0;
+        std::optional<std::size_t> finishedDelivered;
+        std::atomic<int> imagesDelivered{0};
+        std::atomic<int> failuresReported{0};
+        std::atomic<bool> runFinished{false};
+
+        const auto imageCallback = camera.registerGrabCallback(
+            [&imagesDelivered](const Pylon::CPylonImage&, std::size_t, const CameraCaptureFacts&) {
+                imagesDelivered.fetch_add(1, std::memory_order_acq_rel);
+            });
+
+        const Camera::GrabFrameFailed frameFailed = [&](const std::string& reason) {
+            std::lock_guard<std::mutex> lock(incompleteMutex);
+            failureReasons.push_back(reason);
+            failureSequence = ++eventSequence;
+            failuresReported.fetch_add(1, std::memory_order_acq_rel);
+        };
+        const Camera::GrabRunFinished runFinishedCallback = [&](const std::size_t delivered, bool,
+                                                                const std::string&) {
+            std::lock_guard<std::mutex> lock(incompleteMutex);
+            finishedDelivered = delivered;
+            finishedSequence = ++eventSequence;
+            runFinished.store(true, std::memory_order_release);
+        };
+        const auto resetRun = [&] {
+            std::lock_guard<std::mutex> lock(incompleteMutex);
+            failureReasons.clear();
+            eventSequence = failureSequence = finishedSequence = 0;
+            finishedDelivered.reset();
+            imagesDelivered.store(0, std::memory_order_release);
+            failuresReported.store(0, std::memory_order_release);
+            runFinished.store(false, std::memory_order_release);
+        };
+        const auto waitForFinished = [&] {
+            // The CTest timeout ends a run in which the worker never finishes.
+            while (!runFinished.load(std::memory_order_acquire))
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        };
+
+        // Single: the one forced failure ends the run with pylon's reason, nothing is delivered,
+        // and finished follows the failure notification.
+        resetRun();
+        forceFailedBuffers(camera, 1);
+        {
+            const auto started = camera.startAcquisition(CameraAcquisitionAction::Single,
+                runFinishedCallback, frameFailed);
+            assert(started.started);
+        }
+        waitForFinished();
+        camera.stop();
+        {
+            std::lock_guard<std::mutex> lock(incompleteMutex);
+            assert(failureReasons.size() == 1U);
+            assert(failureReasons.front().find("The buffer was incompletely grabbed.")
+                != std::string::npos);
+            assert(finishedDelivered.has_value() && *finishedDelivered == 0U);
+            assert(failureSequence > 0 && finishedSequence > failureSequence);
+        }
+        assert(imagesDelivered.load(std::memory_order_acquire) == 0);
+        assert(camera.runtimeDiagnostics().delivered == 0U && camera.runtimeDiagnostics().failed == 1U);
+
+        // The same connection then captures a normal Single, with no failure.
+        resetRun();
+        {
+            const auto started = camera.startAcquisition(CameraAcquisitionAction::Single,
+                runFinishedCallback, frameFailed);
+            assert(started.started);
+        }
+        waitForFinished();
+        camera.stop();
+        {
+            std::lock_guard<std::mutex> lock(incompleteMutex);
+            assert(failureReasons.empty());
+            assert(finishedDelivered.has_value() && *finishedDelivered == 1U);
+            assert(finishedSequence > 0);
+        }
+        assert(imagesDelivered.load(std::memory_order_acquire) == 1);
+        assert(camera.runtimeDiagnostics().delivered == 1U && camera.runtimeDiagnostics().failed == 0U);
+
+        // Live under software trigger, one trigger at a time: each trigger yields exactly one
+        // result, so the three forced failures and the two successes are counted exactly.
+        resetRun();
+        setEnumFeature(camera, "TriggerSelector", "FrameStart");
+        setEnumFeature(camera, "TriggerMode", "On");
+        setEnumFeature(camera, "TriggerSource", "Software");
+        forceFailedBuffers(camera, 3);
+        {
+            const auto started = camera.startAcquisition(CameraAcquisitionAction::Live,
+                runFinishedCallback, frameFailed);
+            assert(started.started);
+        }
+        assert(camera.runtimeDiagnostics().grabbing);
+        for (int wanted = 1; wanted <= 3; ++wanted) {
+            sendSoftwareTrigger(camera);
+            // The CTest timeout ends a run in which no failed result arrives.
+            while (failuresReported.load(std::memory_order_acquire) < wanted)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            assert(camera.runtimeDiagnostics().grabbing);
+            assert(camera.runtimeDiagnostics().failed == static_cast<std::uint64_t>(wanted));
+        }
+        for (int wanted = 1; wanted <= 2; ++wanted) {
+            sendSoftwareTrigger(camera);
+            // The CTest timeout ends a run in which no image arrives.
+            while (imagesDelivered.load(std::memory_order_acquire) < wanted)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            assert(camera.runtimeDiagnostics().grabbing);
+        }
+        // Stopping the capture adds no failure notification.
+        camera.stop();
+        {
+            std::lock_guard<std::mutex> lock(incompleteMutex);
+            assert(failureReasons.size() == 3U);
+            for (const auto& reason : failureReasons)
+                assert(reason.find("The buffer was incompletely grabbed.") != std::string::npos);
+        }
+        assert(failuresReported.load(std::memory_order_acquire) == 3);
+        assert(imagesDelivered.load(std::memory_order_acquire) == 2);
+        {
+            const auto diagnostics = camera.runtimeDiagnostics();
+            assert(!diagnostics.grabbing && diagnostics.delivered == 2U && diagnostics.failed == 3U);
+        }
+        // The fixed-buffer block below captures freely again.
+        setEnumFeature(camera, "TriggerMode", "Off");
+        camera.deregisterGrabCallback(imageCallback);
+    }
 
     // Fixed-buffer zero-copy path on real pylon emulator: verifies fixed addresses, retention without
     // overwrite while grabbing, clean releaseAll after stop(), and re-registration after ROI change.

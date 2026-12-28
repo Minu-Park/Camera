@@ -1,5 +1,7 @@
 ## Unreleased
 
+- End a Single capture at once with pylon's reason when an image is incompletely grabbed, and count each such image as failed in Live while capturing goes on.
+
 - Keep the neutral multipart adapter allocation-free after warmup when auxiliary part ordinals are not reported. Compact generated role resource keys preserve separate original components and lineage; SDK-reported part IDs and original samples are unchanged.
 
 - Do not admit an empty Stereo selection solely because a nonselected original component is readable; selected raw-only and partial image or range frames remain deliverable.
