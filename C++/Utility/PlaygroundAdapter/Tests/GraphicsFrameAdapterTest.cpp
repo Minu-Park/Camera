@@ -1092,11 +1092,13 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     confidencePart.sourceId = 0U; // Availability is explicit in this normal synthetic report.
     // Disparity supplies none of these optional reports.
     GraphicsLocalFrameContextSource storage;
-    const auto verifyOriginal = [](const GraphicsFrame& frame, const CameraStereoPartView& expected) {
+    const auto verifyOriginal = [](const GraphicsFrame& frame, const CameraStereoPartView& expected,
+                                   GraphicsContentKind content) {
         const auto id = "source-part-" + std::to_string(expected.index);
         for (const auto& original : frame.sourceComponents()) {
             if (original.descriptor.id != id) continue;
             assert(original.payload.layout.source.componentType == expected.componentType);
+            assert(original.descriptor.capture.content == content);
             assert(original.payload.layout.source.sourceId == expected.sourceId);
             assert(original.payload.layout.parts[0].source.reportedXOffset == expected.offsetX);
             assert(original.payload.layout.parts[0].source.reportedYOffset == expected.offsetY);
@@ -1119,9 +1121,9 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     profile.family = PylonScene3DProfile::DeviceFamily::StereoMini;
     const auto stereo = adapter.convertStereoParts(stereoParts, profile, storage, 1101U);
     assert(stereo && stereo->sourceComponents().size() == 3U && stereo->hasRangeFrame());
-    verifyOriginal(*stereo, xyzPart);
-    verifyOriginal(*stereo, confidencePart);
-    assert(stereo->images().front().payload.data() == verifyOriginal(*stereo, intensityPart));
+    verifyOriginal(*stereo, xyzPart, GraphicsContentKind::Range);
+    verifyOriginal(*stereo, confidencePart, GraphicsContentKind::Confidence);
+    assert(stereo->images().front().payload.data() == verifyOriginal(*stereo, intensityPart, GraphicsContentKind::Intensity));
     const auto& range = stereo->ranges().front();
     assert(range.payload.lengthUnit == GraphicsLengthUnit::Millimeter);
     assert(range.payload.xValues[1] == 4.0F && range.payload.yValues[1] == 5.0F && range.payload.zValues[1] == 6.0F);
@@ -1136,7 +1138,7 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
         input.originals = {xyzPart, padded, confidencePart};
         const auto delivered = adapter.convertStereoParts(input, profile, storage, 1113U);
         assert(delivered && delivered->hasImage() && delivered->hasRangeFrame());
-        const auto* source = verifyOriginal(*delivered, padded);
+        const auto* source = verifyOriginal(*delivered, padded, GraphicsContentKind::Intensity);
         const auto& image = delivered->images().front();
         assert(image.payload.height == 2 && image.payload.stride == 4 && image.payload.pixels.size() == sizeof(intensity));
         assert(image.payload.data() != source && image.descriptor.derivedFromSources.size() == 1U);
@@ -1158,7 +1160,7 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     const auto rawOnly = adapter.convertStereoParts(stereoParts, profile, storage, 1104U);
     assert(rawOnly && rawOnly->hasRangeFrame() && rawOnly->images().empty()
         && rawOnly->sourceComponents().size() == 3U);
-    verifyOriginal(*rawOnly, custom);
+    verifyOriginal(*rawOnly, custom, GraphicsContentKind::Intensity);
     assert(rawOnly->ranges().front().payload.intensity.empty());
     stereoParts.intensity = intensityPart;
 
@@ -1171,8 +1173,8 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     profile.baseline = 0.1; profile.focalLength = 100.0;
     const auto ace = adapter.convertStereoParts(stereoParts, profile, storage, 1102U);
     assert(ace && ace->hasRangeFrame() && ace->sourceComponents().size() == 3U);
-    verifyOriginal(*ace, disparityPart);
-    verifyOriginal(*ace, confidencePart);
+    verifyOriginal(*ace, disparityPart, GraphicsContentKind::Disparity);
+    verifyOriginal(*ace, confidencePart, GraphicsContentKind::Confidence);
     const auto& aceRange = ace->ranges().front();
     assert(std::abs(aceRange.payload.zValues[0] - 1250.0F) < 0.001F);
     assert(aceRange.descriptor.derivedFromSources.size() == 2U);
@@ -1191,9 +1193,9 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     blaze.originalParts = {xyzPart, intensityPart, confidencePart};
     const auto result = BlazeGraphicsFrameAdapter{}.convertSource(blaze, storage, 1103U);
     assert(result && result->hasRangeFrame() && result->sourceComponents().size() == 3U);
-    verifyOriginal(*result, xyzPart);
-    verifyOriginal(*result, confidencePart);
-    assert(result->images().front().payload.data() == verifyOriginal(*result, intensityPart));
+    verifyOriginal(*result, xyzPart, GraphicsContentKind::Range);
+    verifyOriginal(*result, confidencePart, GraphicsContentKind::Confidence);
+    assert(result->images().front().payload.data() == verifyOriginal(*result, intensityPart, GraphicsContentKind::Intensity));
     const auto& blazeRange = result->ranges().front();
     assert(blazeRange.payload.xValues[3] == 10.0F && blazeRange.payload.yValues[3] == 11.0F
         && blazeRange.payload.zValues[3] == 12.0F);
@@ -1208,11 +1210,27 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     const auto rawRange = BlazeGraphicsFrameAdapter{}.convertSource(rawBlaze, storage, 1105U);
     assert(rawRange && !rawRange->hasRangeFrame() && rawRange->images().size() == 1U);
     assert(rawRange->sourceComponents().size() == 1U);
+    assert(rawRange->sourceComponents().front().descriptor.capture.content == GraphicsContentKind::Unspecified);
     const auto& rawSource = rawRange->sourceComponents().front().payload;
     assert(rawSource.layout.format->code == static_cast<std::uint32_t>(Pylon::PixelType_Coord3D_C16));
     assert(std::memcmp(rawSource.partBytes[0].data(), disparity, sizeof(disparity)) == 0);
     assert(rawRange->images().front().descriptor.derivedFromSources.size() == 1U);
     assert(std::memcmp(rawRange->images().front().payload.data(), disparity, sizeof(disparity)) == 0);
+    // Ordinary images with identical storage retain the actual report (or
+    // absence) instead of choosing content from the pixel format or name.
+    auto unclassified = intensityPart;
+    for (const auto reported : {std::optional<std::uint64_t>{},
+                                std::optional<std::uint64_t>{Pylon::ComponentType_Undefined}}) {
+        unclassified.componentType = reported;
+        const auto capture = adapter.convertImageViewFrame(unclassified, storage, 1106U);
+        assert(capture && capture->hasImage() && capture->sourceComponents().size() == 1U);
+        const auto& original = capture->sourceComponents().front();
+        assert(original.payload.layout.source.componentType == reported);
+        assert(original.descriptor.capture.content == GraphicsContentKind::Unspecified);
+        assert(original.payload.partBytes[0].size() == sizeof(intensity));
+        assert(std::memcmp(original.payload.partBytes[0].data(), intensity, sizeof(intensity)) == 0);
+        assert(capture->images().front().payload.data() == original.payload.partBytes[0].data());
+    }
     std::puts("Camera normal Stereo XYZ/disparity and blaze XYZ source-lineage fixtures: PASS");
 }
 
@@ -1423,6 +1441,10 @@ int main(int argc, char** argv)
 
     if (argc == 2 && std::strcmp(argv[1], "--source-selection") == 0) {
         verifyStereoSelectionAdmission(PylonGraphicsFrameAdapter{});
+        return 0;
+    }
+    if (argc == 2 && std::strcmp(argv[1], "--source-component-roles") == 0) {
+        verifyCanonicalMultipartSources(PylonGraphicsFrameAdapter{});
         return 0;
     }
     if (argc == 2 && std::strcmp(argv[1], "--source-multipart") == 0) {
