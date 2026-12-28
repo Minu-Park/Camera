@@ -239,6 +239,18 @@ inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampl
 {
     auto original = builder.addSourceComponent(id, layout, parts, count, name);
     CameraAdapterDetail::applyCapture(original.capture(), capture);
+    // EComponentType is the reported meaning of a pylon component (not
+    // its pixel encoding). Preserve known camera roles on the original,
+    // leaving absent, undefined and other reported types unclassified.
+    if (layout.source.componentType) {
+        switch (*layout.source.componentType) {
+        case Pylon::ComponentType_Intensity: original.capture().content = GraphicsContentKind::Intensity; break;
+        case Pylon::ComponentType_Range: original.capture().content = GraphicsContentKind::Range; break;
+        case Pylon::ComponentType_Confidence: original.capture().content = GraphicsContentKind::Confidence; break;
+        case Pylon::ComponentType_Disparity: original.capture().content = GraphicsContentKind::Disparity; break;
+        default: break;
+        }
+    }
     if (orientation)
         original.capture().attributes.setInteger("Basler.pylon.ImageOrientation", static_cast<int>(*orientation));
 }
