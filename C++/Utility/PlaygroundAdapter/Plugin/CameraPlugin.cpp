@@ -1,6 +1,7 @@
 #include <Playground/DevicePlugin.h>
 
 #include "Camera.h"
+#include "CameraDeviceIdentity.h"
 #include "CameraGrabDiagnostics.h"
 #include "CameraParameters.h"
 #include "CameraSystem.h"
@@ -17,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -67,14 +69,6 @@ struct CallbackGuard {
     std::shared_ptr<CallbackState> state;
     bool entered = false;
 };
-
-[[nodiscard]] std::string deviceIdFor(const Pylon::CDeviceInfo& info)
-{
-    const std::string serial = info.GetSerialNumber().c_str();
-    const std::string model = info.GetModelName().c_str();
-    if (!serial.empty()) return model.empty() ? serial : model + " #" + serial;
-    return info.GetFullName().c_str();
-}
 
 [[nodiscard]] const char* imageReasonText(const PylonImageRejection::Reason reason) noexcept
 {
@@ -619,22 +613,35 @@ public:
         }
         std::vector<DeviceInfo> devices;
         devices.reserve(found.size());
+        std::vector<std::string> duplicateIds;
         {
             std::lock_guard<std::mutex> lock(_mutex);
+            std::set<std::string> seenIds;
             for (const auto& info : found) {
+                const auto fields = CameraDeviceIdentity::fieldsOf(info);
+                const std::string id = CameraDeviceIdentity::deviceIdFor(fields);
+                // The first device owns an id, matching the host's duplicate-id rule,
+                // so a later duplicate cannot redirect createDevice() through _found.
+                if (!seenIds.insert(id).second) {
+                    duplicateIds.push_back(id);
+                    continue;
+                }
                 DeviceInfo device;
-                device.id = deviceIdFor(info);
-                const std::string friendly = info.GetFriendlyName().c_str();
-                const std::string model = info.GetModelName().c_str();
-                const std::string serial = info.GetSerialNumber().c_str();
-                device.name = friendly.empty() ? model : friendly;
-                if (!serial.empty()) device.details.push_back({"Serial number", serial});
-                if (!model.empty()) device.details.push_back({"Model", model});
-                device.exclusiveKey = serial.empty() ? std::string() : cameraKey(serial);
+                device.id = id;
+                device.name = fields.friendlyName.empty() ? fields.modelName : fields.friendlyName;
+                if (!fields.serialNumber.empty())
+                    device.details.push_back({"Serial number", fields.serialNumber});
+                if (!fields.modelName.empty())
+                    device.details.push_back({"Model", fields.modelName});
+                device.exclusiveKey = fields.serialNumber.empty()
+                    ? std::string()
+                    : cameraKey(fields.serialNumber);
                 _found[device.id] = info;
                 devices.push_back(std::move(device));
             }
         }
+        for (const auto& id : duplicateIds)
+            log(LogLevel::Warning, "A second camera with the id \"" + id + "\" was ignored.");
         if (devices.empty() && !searchCancelled())
             log(LogLevel::Warning, CameraSystem::emptyDiscoveryMessage());
         _firstSearch.store(false, std::memory_order_release);
