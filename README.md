@@ -107,6 +107,8 @@ The Playground plugin always captures this way, Single and Live, 2D and 3D. A mo
 
 Multipart 3D buffers remain SDK-owned for the callback duration. Consumers that retain data after the callback must create their own validated representation. Blaze range diagnostics retain the SDK's readable byte count when available and distinguish the SDK-reported row stride from the stride chosen by the adapter.
 
+The selected native blaze `Coord3D_ABC32f` original also retains the fixed format semantics documented by [Basler](https://docs.baslerweb.com/pixel-format-%28blaze%29): Cartesian XYZ in millimeters. These are recorded in the existing capture attributes using [SFNC](https://www.emva.org/wp-content/uploads/GenICam_SFNC_v2_7.pdf#page=399) names and values `Scan3dCoordinateSystem=Cartesian` and `Scan3dDistanceUnit=Millimeter`. They describe manufacturer-guaranteed format semantics, not feature-node reads. Output mode, coordinate reference, axis scale/offset and configured invalid-data values are not inferred. Stereo mini, scalar range, intensity and confidence originals do not receive these blaze-specific facts.
+
 For ordinary 2D BayerGR8, BayerRG8, BayerGB8 and BayerBG8 images, the adapter
 publishes the matching GE Bayer format and the original one-byte sensor samples.
 It copies only the image bytes, not SDK row padding, into frame-owned storage.

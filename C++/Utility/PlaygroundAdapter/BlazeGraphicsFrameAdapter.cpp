@@ -303,18 +303,31 @@ bool buildBlazeToBuilder(
     const auto rangeSourceId = CameraAdapterDetail::pylonPartId(rangeOriginal, "range");
     const auto intensitySourceId = CameraAdapterDetail::pylonPartId(intensityOriginal, "intensity");
     const auto confidenceSourceId = CameraAdapterDetail::pylonPartId(confidenceOriginal, "confidence");
+    // The documented native blaze Coord3D_ABC32f format supplies Cartesian XYZ
+    // in millimeters. This describes the selected original's fixed meaning,
+    // not a capture-time query of the SFNC settings or invalid-data marker.
+    const auto geometryFor = [&](const CameraStereoPartView& part) {
+        return !source.rangeAsImage && rangeOriginal.valid
+            && part.index == rangeOriginal.index
+            && source.rangePixelType == Pylon::PixelType_Coord3D_ABC32f
+            && part.pixelType == Pylon::PixelType_Coord3D_ABC32f
+            ? CameraAdapterDetail::PylonOriginalGeometry::BlazeCartesianMillimeter
+            : CameraAdapterDetail::PylonOriginalGeometry::Unspecified;
+    };
     bool retained = false;
     bool rangeAlias = false, intensityAlias = false, confidenceAlias = false;
     if (!source.originalParts.empty()) {
         for (const auto& part : source.originalParts) {
             bool exactImageView = false;
-            retained = CameraAdapterDetail::retainPylonPart(builder, part, scratch, facts, "component", &exactImageView) || retained;
+            retained = CameraAdapterDetail::retainPylonPart(builder, part, scratch, facts, "component",
+                &exactImageView, geometryFor(part)) || retained;
             if (rangeOriginal.valid && part.index == rangeOriginal.index) rangeAlias = exactImageView;
             if (intensityOriginal.valid && part.index == intensityOriginal.index) intensityAlias = exactImageView;
             if (confidenceOriginal.valid && part.index == confidenceOriginal.index) confidenceAlias = exactImageView;
         }
     } else {
-        retained = CameraAdapterDetail::retainPylonPart(builder, rangeOriginal, scratch, facts, "range", &rangeAlias) || retained;
+        retained = CameraAdapterDetail::retainPylonPart(builder, rangeOriginal, scratch, facts, "range",
+            &rangeAlias, geometryFor(rangeOriginal)) || retained;
         retained = CameraAdapterDetail::retainPylonPart(builder, intensityOriginal, scratch, facts, "intensity", &intensityAlias) || retained;
         retained = CameraAdapterDetail::retainPylonPart(builder, confidenceOriginal, scratch, facts, "confidence", &confidenceAlias) || retained;
     }

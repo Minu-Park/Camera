@@ -1119,8 +1119,27 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     stereoParts.originals = {xyzPart, intensityPart, confidencePart};
     PylonScene3DProfile profile;
     profile.family = PylonScene3DProfile::DeviceFamily::StereoMini;
+    const auto hasBlazeCoordinateFacts = [](const GraphicsCaptureInfo& capture, const bool expected) {
+        const auto* system = capture.attributes.find("Scan3dCoordinateSystem");
+        const auto* unit = capture.attributes.find("Scan3dDistanceUnit");
+        if (expected) {
+            assert(system && system->type == GraphicsAttributeType::Text && system->text == "Cartesian");
+            assert(unit && unit->type == GraphicsAttributeType::Text && unit->text == "Millimeter");
+        } else {
+            assert(!system && !unit);
+        }
+        // The format documentation is not an observation of these capture-time settings.
+        assert(!capture.attributes.find("Scan3dOutputMode"));
+        assert(!capture.attributes.find("Scan3dCoordinateSystemReference"));
+        assert(!capture.attributes.find("Scan3dCoordinateScale"));
+        assert(!capture.attributes.find("Scan3dCoordinateOffset"));
+        assert(!capture.attributes.find("Scan3dInvalidDataFlag"));
+        assert(!capture.attributes.find("Scan3dInvalidDataValue"));
+    };
     const auto stereo = adapter.convertStereoParts(stereoParts, profile, storage, 1101U);
     assert(stereo && stereo->sourceComponents().size() == 3U && stereo->hasRangeFrame());
+    for (const auto& original : stereo->sourceComponents())
+        hasBlazeCoordinateFacts(original.descriptor.capture, false);
     verifyOriginal(*stereo, xyzPart, GraphicsContentKind::Range);
     verifyOriginal(*stereo, confidencePart, GraphicsContentKind::Confidence);
     assert(stereo->images().front().payload.data() == verifyOriginal(*stereo, intensityPart, GraphicsContentKind::Intensity));
@@ -1193,6 +1212,8 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     blaze.originalParts = {xyzPart, intensityPart, confidencePart};
     const auto result = BlazeGraphicsFrameAdapter{}.convertSource(blaze, storage, 1103U);
     assert(result && result->hasRangeFrame() && result->sourceComponents().size() == 3U);
+    for (const auto& original : result->sourceComponents())
+        hasBlazeCoordinateFacts(original.descriptor.capture, original.descriptor.id == "source-part-0");
     verifyOriginal(*result, xyzPart, GraphicsContentKind::Range);
     verifyOriginal(*result, confidencePart, GraphicsContentKind::Confidence);
     assert(result->images().front().payload.data() == verifyOriginal(*result, intensityPart, GraphicsContentKind::Intensity));
@@ -1202,6 +1223,16 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     assert(blazeRange.payload.intensity[3] == 400.0F && blazeRange.payload.confidence[3] == 10.0F);
     assert(blazeRange.payload.lengthUnit == GraphicsLengthUnit::Millimeter);
     assert(blazeRange.descriptor.derivedFromSources.size() == 3U);
+
+    // The neutral source seam also retains the selected original when there
+    // is no separate SDK component list, without labeling its other sources.
+    auto fallbackBlaze = blaze;
+    fallbackBlaze.originalParts.clear();
+    const auto fallbackResult = BlazeGraphicsFrameAdapter{}.convertSource(fallbackBlaze, storage, 1104U);
+    assert(fallbackResult && fallbackResult->hasRangeFrame() && fallbackResult->sourceComponents().size() == 3U);
+    for (const auto& original : fallbackResult->sourceComponents())
+        hasBlazeCoordinateFacts(original.descriptor.capture, original.descriptor.id == "source-part-0");
+
     BlazeRangeSource rawBlaze;
     rawBlaze.width = rawBlaze.height = 2;
     rawBlaze.rangeAsImage = true;
@@ -1210,6 +1241,7 @@ static void verifyCanonicalMultipartSources(const PylonGraphicsFrameAdapter& ada
     const auto rawRange = BlazeGraphicsFrameAdapter{}.convertSource(rawBlaze, storage, 1105U);
     assert(rawRange && !rawRange->hasRangeFrame() && rawRange->images().size() == 1U);
     assert(rawRange->sourceComponents().size() == 1U);
+    hasBlazeCoordinateFacts(rawRange->sourceComponents().front().descriptor.capture, false);
     assert(rawRange->sourceComponents().front().descriptor.capture.content == GraphicsContentKind::Unspecified);
     const auto& rawSource = rawRange->sourceComponents().front().payload;
     assert(rawSource.layout.format->code == static_cast<std::uint32_t>(Pylon::PixelType_Coord3D_C16));
