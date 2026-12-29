@@ -20,11 +20,11 @@ struct CameraStereoParts {
 };
 
 /**
- * @brief Converts pylon 2D images and multipart containers into a GraphicsFrameBuilder.
+ * @brief Builds pylon 2D images and multipart containers into a GraphicsFrameBuilder.
  *
- * Retain original readable source components with their actual reported identity and
- * documented layout. Exact supported views alias them; converted/calibrated outputs
- * declare source lineage. Unsupported presentation remains original source data.
+ * Retains original readable source components with their reported identity, documented
+ * layout and received bytes. Images and range fields refer to their channels; computed
+ * values declare their original sources. Unsupported presentation remains original data.
  * The caller publishes the builder and handles its storage result.
  */
 class PylonGraphicsFrameAdapter final
@@ -32,7 +32,7 @@ class PylonGraphicsFrameAdapter final
 public:
     /**
      * @brief Adds one 2D grab result already residing in a fixed buffer directly to @p builder without copying.
-     * @return False when the grab result does not match a direct zero-copy layout (caller may fall back to copy).
+     * @return False when the grab result has no readable image view.
      */
     [[nodiscard]] bool addDirectImageToBuilder(
         const Pylon::CGrabResultPtr& result,
@@ -50,7 +50,7 @@ public:
         std::uint64_t frameSequence = 0U,
         const std::atomic<bool>* cancelled = nullptr) const;
 
-    /** Adds one converted 2D pylon image to @p builder. */
+    /** Adds one 2D pylon image to @p builder. */
     [[nodiscard]] bool convertGraphicsImageToBuilder(
         const Pylon::CPylonImage& image,
         GraphicsFrameBuilder& builder,

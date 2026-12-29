@@ -461,19 +461,18 @@ private:
                 std::optional<PylonImageRejection> rejection;
                 added = _adapter.addDirectImageToBuilder(
                     result, builder, facts, sequence, &rejection, &_cancelled);
-                if (!added) {
-                    // Converted, packed, or non-direct 2D layout: use the same fixed-buffer
-                    // builder so GraphicsEngine owns fallback placement, with original and
-                    // independently interpreted samples; deliver() still returns bufferIndex.
+                if (!added && !rejection) {
+                    // An invalid or unusual 2D result: use the same fixed-buffer builder
+                    // so GraphicsEngine owns fallback placement; deliver() still returns bufferIndex.
                     Pylon::CPylonImage image;
                     image.AttachGrabResultBuffer(result);
                     added = _adapter.convertGraphicsImageToBuilder(
                         image, builder, facts, sequence, &rejection, &_cancelled);
-                    if (rejection) logImageRejection(*rejection);
-                    if (!added) {
-                        reportLost(builder, rejection ? imageReasonText(rejection->reason) : "no image was produced");
-                        return false;
-                    }
+                }
+                if (rejection) logImageRejection(*rejection);
+                if (!added) {
+                    reportLost(builder, rejection ? imageReasonText(rejection->reason) : "no image was produced");
+                    return false;
                 }
             }
             auto built = builder.publish();

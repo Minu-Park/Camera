@@ -364,16 +364,12 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
         )
     endif()
 
-    # The blaze conversion parallelizes rows when OpenMP is available; the
-    # conversion is identical without it.
-    find_package(OpenMP QUIET COMPONENTS CXX)
     set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
     add_library(CameraPlaygroundAdapter STATIC
         Utility/PlaygroundAdapter/BlazeGraphicsFrameAdapter.h
         Utility/PlaygroundAdapter/BlazeGraphicsFrameAdapter.cpp
         Utility/PlaygroundAdapter/CaptureInfo.h
-        Utility/PlaygroundAdapter/PackedImageRows.h
         Utility/PlaygroundAdapter/PylonAssemblyRejection.h
         Utility/PlaygroundAdapter/PylonGraphicsFrameAdapter.h
         Utility/PlaygroundAdapter/PylonSourceComponent.h
@@ -391,9 +387,6 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
             Camera
             GraphicsEngine::Contracts
     )
-    if(OpenMP_CXX_FOUND)
-        target_link_libraries(CameraPlaygroundAdapter PRIVATE OpenMP::OpenMP_CXX)
-    endif()
     message(STATUS "[Camera] Camera::PlaygroundAdapter enabled.")
 
     if(CAMERA_BUILD_TESTS)

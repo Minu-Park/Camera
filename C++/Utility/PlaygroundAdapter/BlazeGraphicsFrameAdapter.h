@@ -30,10 +30,10 @@ struct BlazeScalarSource
 };
 
 /**
- * @brief Neutral source data for the blaze conversion.
+ * @brief Neutral source data for blaze frame assembly.
  *
  * The pylon adapter fills this from its data container; tests build the same
- * view directly so the conversion math is covered without a device.
+ * view directly so range assembly is covered without a device.
  */
 struct BlazeRangeSource
 {
@@ -54,7 +54,7 @@ struct BlazeRangeSource
     /** SDK-reported stride and readable extent. Zero denotes an unavailable value. */
     std::size_t reportedCoordinateStride = 0;
     std::size_t coordinateReadableBytes = 0;
-    // Exact original SDK component views, before any planning/normalization.
+    // Exact original SDK component views, before frame assembly.
     std::vector<CameraStereoPartView> originalParts;
 };
 

@@ -14,7 +14,7 @@
 #include <cstdint>
 #include <utility>
 
-/** Non-owning SDK part view; payload stays owned by the caller through conversion. */
+/** Non-owning SDK part view; payload stays owned by the caller through frame assembly. */
 struct CameraStereoPartView
 {
     const void* data = nullptr;
@@ -100,8 +100,10 @@ namespace CameraAdapterDetail {
     case Pylon::PixelType_RGB10planar:
     case Pylon::PixelType_RGB12planar:
     case Pylon::PixelType_RGB16planar:
+    case Pylon::PixelType_YUV411packed:
     case Pylon::PixelType_YUV422packed:
     case Pylon::PixelType_YUV422_YUYV_Packed:
+    case Pylon::PixelType_YUV444packed:
     case Pylon::PixelType_BiColorRGBG8:
     case Pylon::PixelType_BiColorRGBG10:
     case Pylon::PixelType_BiColorRGBG10p:
@@ -118,6 +120,41 @@ namespace CameraAdapterDetail {
     const auto code = static_cast<std::uint32_t>(type);
     if (!GraphicsFormatRegistry::find(authority, code)) return std::nullopt;
     return GraphicsFormatIdentity{authority, code, std::nullopt, {}};
+}
+
+// Stored bits of one sample or group row, from the pylon EPixelType bit-count field.
+// For planar formats this is the row width of one plane, not of all planes.
+[[nodiscard]] inline std::optional<std::size_t> pylonRowBits(
+    const std::size_t width, const Pylon::EPixelType pixelType) noexcept
+{
+    if (!width || pixelType == Pylon::PixelType_Undefined) return std::nullopt;
+    auto bits = (static_cast<std::uint32_t>(pixelType) >> 16U) & 0xFFU;
+    if (!bits) return std::nullopt;
+    if (Pylon::IsPlanar(pixelType)) {
+        const auto planes = Pylon::PlaneCount(pixelType);
+        if (!planes || bits % planes) return std::nullopt;
+        bits /= planes;
+    }
+    if (width > (std::numeric_limits<std::size_t>::max)() / bits) return std::nullopt;
+    return width * bits;
+}
+
+[[nodiscard]] inline std::optional<std::size_t> pylonRowBytes(
+    const std::size_t width, const Pylon::EPixelType pixelType) noexcept
+{
+    const auto bits = pylonRowBits(width, pixelType);
+    if (!bits) return std::nullopt;
+    if (*bits > (std::numeric_limits<std::size_t>::max)() - 7U) return std::nullopt;
+    return (*bits + 7U) / 8U;
+}
+
+/** Whether a standard pylon format has channels that form a displayable image. */
+[[nodiscard]] inline bool pylonImageFormat(const Pylon::EPixelType pixelType) noexcept
+{
+    if (!standardPylonLayout(pixelType)) return false;
+    return Pylon::IsMono(pixelType) || Pylon::IsRGB(pixelType) || Pylon::IsBGR(pixelType)
+        || Pylon::IsRGBA(pixelType) || Pylon::IsBGRA(pixelType) || Pylon::IsYUV(pixelType)
+        || Pylon::IsBiColor(pixelType);
 }
 
 inline void describePylonSourceLayout(GraphicsSampleComponentLayout& layout,
@@ -157,13 +194,31 @@ inline void describePylonSourceLayout(GraphicsSampleComponentLayout& layout,
 
     // GetStride is the actual byte distance between rows. For a continuous
     // packed image pylon deliberately reports no stride (ComputeStride).
+    // A reported stride stays the declared row layout even when the payload is
+    // shortened; GraphicsEngine marks samples past the readable bytes invalid.
     if (layout.extent && !Pylon::IsPlanar(source.pixelType) && !Pylon::IsYUVSemiplanar(source.pixelType)) {
         part.kind = GraphicsSampleStorageKind::Raster;
-        if (source.bytes && source.hasStride && source.stride && source.stride <= (std::numeric_limits<std::size_t>::max)() / 8U
-            && source.height - 1U <= (source.bytes - 1U) / source.stride)
-            part.raster = GraphicsRasterLayout{GraphicsSampleRowBoundary::LinePadded, source.stride * 8U};
-        else if (!source.hasStride && !source.padding && Pylon::IsPacked(source.pixelType))
+        const bool strided = source.hasStride && source.stride != 0U;
+        const auto rowStrideBits = strided ? source.stride * 8U : std::size_t{0};
+        if (strided && source.stride <= (std::numeric_limits<std::size_t>::max)() / 8U
+            && (source.height <= 1U
+                || source.height - 1U <= (std::numeric_limits<std::size_t>::max)() / rowStrideBits))
+            part.raster = GraphicsRasterLayout{GraphicsSampleRowBoundary::LinePadded, rowStrideBits};
+        else if (!strided && !source.padding && pylonRowBits(source.width, source.pixelType))
             part.raster = GraphicsRasterLayout{GraphicsSampleRowBoundary::ImageContinuous, std::nullopt};
+        else if (!strided && source.padding) {
+            const auto rowBits = pylonRowBits(source.width, source.pixelType);
+            if (rowBits && *rowBits % 8U == 0U) {
+                const auto rowBytes = *rowBits / 8U;
+                if (source.padding <= (std::numeric_limits<std::size_t>::max)() - rowBytes) {
+                    const auto stride = rowBytes + source.padding;
+                    if (stride <= (std::numeric_limits<std::size_t>::max)() / 8U
+                        && (source.height <= 1U
+                            || source.height - 1U <= (std::numeric_limits<std::size_t>::max)() / (stride * 8U)))
+                        part.raster = GraphicsRasterLayout{GraphicsSampleRowBoundary::LinePadded, stride * 8U};
+                }
+            }
+        }
     }
     // Pylon explicitly describes its LSB-packed storage even for
     // SDK-specific codes whose canonical PFNC identity is not established.
@@ -235,7 +290,8 @@ private:
 // from the device's feature nodes for this capture.
 enum class PylonOriginalGeometry { Unspecified, BlazeCartesianMillimeter };
 
-inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampleComponentLayout& layout,
+inline GraphicsFrameBuilder::SourceComponent retainPylonSource(
+                       GraphicsFrameBuilder& builder, const GraphicsSampleComponentLayout& layout,
                        const GraphicsSamplePartSource* parts, const std::size_t count,
                        const CameraCaptureFacts& capture,
                        const std::optional<Pylon::EImageOrientation> orientation = std::nullopt,
@@ -262,26 +318,29 @@ inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampl
         original.capture().attributes.setText("Scan3dCoordinateSystem", "Cartesian");
         original.capture().attributes.setText("Scan3dDistanceUnit", "Millimeter");
     }
+    return original;
 }
 
 // Common single-part captures use stack literal spans, not a heap vector.
 // The builder immediately copies these descriptors (not the source samples).
-inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampleComponentLayout& layout,
+inline GraphicsFrameBuilder::SourceComponent retainPylonSource(
+                       GraphicsFrameBuilder& builder, const GraphicsSampleComponentLayout& layout,
                        const std::initializer_list<GraphicsSamplePartSource> parts,
                        const CameraCaptureFacts& capture,
                        const std::optional<Pylon::EImageOrientation> orientation = std::nullopt,
                        const std::string_view id = "source-image", const std::string_view name = "Original Image",
                        const PylonOriginalGeometry geometry = PylonOriginalGeometry::Unspecified)
 {
-    retainPylonSource(builder, layout, parts.begin(), parts.size(), capture, orientation, id, name, geometry);
+    return retainPylonSource(builder, layout, parts.begin(), parts.size(), capture, orientation, id, name, geometry);
 }
 
-inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampleComponentLayout& layout,
+inline GraphicsFrameBuilder::SourceComponent retainPylonSource(
+                       GraphicsFrameBuilder& builder, const GraphicsSampleComponentLayout& layout,
                        const std::vector<GraphicsSamplePartSource>& parts, const CameraCaptureFacts& capture,
                        const std::optional<Pylon::EImageOrientation> orientation = std::nullopt,
                        const std::string_view id = "source-image", const std::string_view name = "Original Image")
 {
-    retainPylonSource(builder, layout, parts.data(), parts.size(), capture, orientation, id, name);
+    return retainPylonSource(builder, layout, parts.data(), parts.size(), capture, orientation, id, name);
 }
 
 [[nodiscard]] inline CameraStereoPartView pylonPartView(
@@ -315,21 +374,19 @@ inline void retainPylonSource(GraphicsFrameBuilder& builder, const GraphicsSampl
     return "source-part-" + std::to_string(part.index);
 }
 
-[[nodiscard]] inline bool retainPylonPart(GraphicsFrameBuilder& builder, const CameraStereoPartView& part,
-                                          const PylonSourceLayoutScratch& scratch,
-                                          const CameraCaptureFacts& capture, const std::string_view role,
-                                          bool* exactImageView = nullptr,
-                                          const PylonOriginalGeometry geometry = PylonOriginalGeometry::Unspecified)
+[[nodiscard]] inline std::optional<GraphicsFrameBuilder::SourceComponent> retainPylonPart(
+    GraphicsFrameBuilder& builder, const CameraStereoPartView& part,
+    const PylonSourceLayoutScratch& scratch, const CameraCaptureFacts& capture,
+    const std::string_view role,
+    const PylonOriginalGeometry geometry = PylonOriginalGeometry::Unspecified)
 {
-    if (exactImageView) *exactImageView = false;
-    if (!part.data || !part.bytes) return false;
+    if (!part.data || !part.bytes) return std::nullopt;
+    std::optional<GraphicsFrameBuilder::SourceComponent> retained;
     scratch.with(part, [&](const auto& layout) {
-        if (exactImageView)
-            *exactImageView = graphicsSourceCanAliasImage(layout, 0U, part.bytes);
-        retainPylonSource(builder, layout, {{part.data, part.bytes}}, capture,
-                         part.orientation, pylonPartId(part, role), "Original component", geometry);
+        retained.emplace(retainPylonSource(builder, layout, {{part.data, part.bytes}}, capture,
+                                          part.orientation, pylonPartId(part, role), "Original component", geometry));
     });
-    return true;
+    return retained;
 }
 
 } // namespace CameraAdapterDetail
