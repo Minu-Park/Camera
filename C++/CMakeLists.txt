@@ -445,7 +445,7 @@ if(CAMERA_BUILD_PLAYGROUND_ADAPTER)
         )
         target_link_libraries(camera_acquisition_start_test
             PRIVATE
-                Camera
+                Camera::PlaygroundAdapter
         )
         add_test(
             NAME camera_acquisition_start_test

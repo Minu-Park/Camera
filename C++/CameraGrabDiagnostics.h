@@ -26,7 +26,9 @@ public:
     explicit RunProgress(const std::size_t target) noexcept : target_(target) {}
 
     bool deliveredFrame() noexcept { ++delivered_; return targetReached(); }
-    bool failedFrame() noexcept { ++failed_; ++diagnosticEvents_; return target_ != 0U; }
+    bool failedFrame() noexcept { incompleteFrame(); return target_ != 0U; }
+    /** Counts a failed result whose image is delivered nevertheless; deliveredFrame() follows. */
+    void incompleteFrame() noexcept { ++failed_; ++diagnosticEvents_; }
     void noResult() noexcept { ++diagnosticEvents_; }
 
     [[nodiscard]] std::size_t delivered() const noexcept { return delivered_; }

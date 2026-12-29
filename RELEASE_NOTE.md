@@ -8,7 +8,7 @@
 
 - Preserve the pylon-reported Intensity, Range, Confidence and Disparity roles on their original source components, independently of pixel format and derived presentations. Unreported component roles stay unspecified.
 
-- End a Single capture at once with pylon's reason when an image is incompletely grabbed, and count each such image as failed in Live while capturing goes on.
+- Show an incompletely grabbed image instead of dropping it. Samples that did not arrive have no value, the capture information says so (`incomplete`, `receivedBytes`, `expectedBytes`), and the log tells pylon's reason. A failed result without an image, such as one of a blaze or Stereo camera, ends a Single capture at once with that reason; Live counts it and goes on.
 
 - Keep the neutral multipart adapter allocation-free after warmup when auxiliary part ordinals are not reported. Compact generated role resource keys preserve separate original components and lineage; SDK-reported part IDs and original samples are unchanged.
 

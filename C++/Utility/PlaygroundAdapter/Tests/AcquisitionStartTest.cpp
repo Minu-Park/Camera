@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "CameraSystem.h"
+#include "PylonGraphicsFrameAdapter.h"
 
 #include <pylon/PylonIncludes.h>
 
@@ -24,8 +25,8 @@
 // where the refusal shows, because pylon first stops the camera again. These tests pin that the
 // start tells the reason of pylon and that the same connection captures again once the camera
 // stops: a refused StartGrabbing() leaves the parameters locked, AcquisitionMode among them.
-// A returned failed result is different again: Single ends at once with pylon's reason and
-// delivers nothing, while Live counts each failed result and keeps grabbing. The emulator forces
+// A returned failed result is different again: the image is delivered with the samples that
+// arrived, the result counts as failed and its reason is logged. The emulator forces
 // such results with ForceFailedBufferCount/ForceFailedBuffer. Live runs software-triggered below,
 // one trigger at a time, so pylon returns exactly one result per trigger and the counts are exact
 // instead of depending on LatestImageOnly skipping results in free-running Live.
@@ -90,6 +91,42 @@ void sendSoftwareTrigger(Camera& camera)
         if (!waiting) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     executeCommandFeature(camera, "TriggerSoftware");
+}
+
+/// An incomplete image keeps its size and its received samples. The others have no value, not even zero.
+void checkIncompleteFrame(GraphicsFrameBuilder& builder, const CameraCaptureFacts& facts,
+                          const std::uint8_t* const buffer)
+{
+    assert(facts.incomplete && facts.incomplete->receivedBytes && facts.incomplete->expectedBytes);
+    const auto received = facts.incomplete->receivedBytes;
+    const auto whole = *facts.incomplete->expectedBytes;
+    assert(received < whole);
+
+    const auto frame = builder.publish();
+    assert(frame && frame.value().images().size() == 1U);
+    const auto& image = frame.value().images().front();
+    const auto width = static_cast<std::uint64_t>(image.payload.width);
+    assert(width * static_cast<std::uint64_t>(image.payload.height) == whole); // Mono8
+    assert(frame.value().sourceComponents().front().payload.partBytes.front().size() == received);
+
+    const auto& attributes = image.descriptor.capture.attributes;
+    const auto* const mark = attributes.find("incomplete");
+    const auto* const arrived = attributes.find("receivedBytes");
+    const auto* const expected = attributes.find("expectedBytes");
+    assert(mark && mark->type == GraphicsAttributeType::Boolean && mark->integer == 1);
+    assert(arrived && arrived->integer == static_cast<std::int64_t>(received));
+    assert(expected && expected->integer == static_cast<std::int64_t>(whole));
+
+    const auto reader = frame.value().read(image.payload.channels.front());
+    assert(reader);
+    const auto sample = [&](const std::uint64_t index) {
+        return reader.value(static_cast<int>(index % width), static_cast<int>(index / width));
+    };
+    for (const std::uint64_t index : {std::uint64_t{0}, received - 1U}) {
+        const auto value = sample(index);
+        assert(value && *value == static_cast<double>(buffer[index]));
+    }
+    assert(!sample(received) && !sample(whole - 1U));
 }
 
 /// Arms the next @p count returned buffers to fail, before any grabbing starts.
@@ -179,38 +216,43 @@ int main()
     {
         std::mutex incompleteMutex;
         std::vector<std::string> failureReasons;
-        int eventSequence = 0;
-        int failureSequence = 0;
-        int finishedSequence = 0;
         std::optional<std::size_t> finishedDelivered;
         std::atomic<int> imagesDelivered{0};
+        std::atomic<int> incompleteDelivered{0};
         std::atomic<int> failuresReported{0};
+        const PylonGraphicsFrameAdapter adapter;
         std::atomic<bool> runFinished{false};
 
         const auto imageCallback = camera.registerGrabCallback(
-            [&imagesDelivered](const Pylon::CPylonImage&, std::size_t, const CameraCaptureFacts&) {
+            [&](const Pylon::CPylonImage& image, const std::size_t sequence, const CameraCaptureFacts& facts) {
+                if (facts.incomplete) {
+                    GraphicsFrameBuilder builder;
+                    std::optional<PylonImageRejection> rejection;
+                    assert(adapter.convertGraphicsImageToBuilder(image, builder, facts, sequence, &rejection));
+                    assert(!rejection);
+                    checkIncompleteFrame(builder, facts, static_cast<const std::uint8_t*>(image.GetBuffer()));
+                    incompleteDelivered.fetch_add(1, std::memory_order_acq_rel);
+                }
                 imagesDelivered.fetch_add(1, std::memory_order_acq_rel);
             });
 
         const Camera::GrabFrameFailed frameFailed = [&](const std::string& reason) {
             std::lock_guard<std::mutex> lock(incompleteMutex);
             failureReasons.push_back(reason);
-            failureSequence = ++eventSequence;
             failuresReported.fetch_add(1, std::memory_order_acq_rel);
         };
         const Camera::GrabRunFinished runFinishedCallback = [&](const std::size_t delivered, bool,
                                                                 const std::string&) {
             std::lock_guard<std::mutex> lock(incompleteMutex);
             finishedDelivered = delivered;
-            finishedSequence = ++eventSequence;
             runFinished.store(true, std::memory_order_release);
         };
         const auto resetRun = [&] {
             std::lock_guard<std::mutex> lock(incompleteMutex);
             failureReasons.clear();
-            eventSequence = failureSequence = finishedSequence = 0;
             finishedDelivered.reset();
             imagesDelivered.store(0, std::memory_order_release);
+            incompleteDelivered.store(0, std::memory_order_release);
             failuresReported.store(0, std::memory_order_release);
             runFinished.store(false, std::memory_order_release);
         };
@@ -220,8 +262,8 @@ int main()
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
         };
 
-        // Single: the one forced failure ends the run with pylon's reason, nothing is delivered,
-        // and finished follows the failure notification.
+        // Single: the incomplete image is the one image of the run, which ends like any other.
+        // The log tells pylon's reason.
         resetRun();
         forceFailedBuffers(camera, 1);
         {
@@ -233,14 +275,19 @@ int main()
         camera.stop();
         {
             std::lock_guard<std::mutex> lock(incompleteMutex);
-            assert(failureReasons.size() == 1U);
-            assert(failureReasons.front().find("The buffer was incompletely grabbed.")
-                != std::string::npos);
-            assert(finishedDelivered.has_value() && *finishedDelivered == 0U);
-            assert(failureSequence > 0 && finishedSequence > failureSequence);
+            assert(failureReasons.empty());
+            assert(finishedDelivered.has_value() && *finishedDelivered == 1U);
         }
-        assert(imagesDelivered.load(std::memory_order_acquire) == 0);
-        assert(camera.runtimeDiagnostics().delivered == 0U && camera.runtimeDiagnostics().failed == 1U);
+        assert(imagesDelivered.load(std::memory_order_acquire) == 1);
+        assert(incompleteDelivered.load(std::memory_order_acquire) == 1);
+        assert(camera.runtimeDiagnostics().delivered == 1U && camera.runtimeDiagnostics().failed == 1U);
+        {
+            std::lock_guard<std::mutex> lock(logMutex);
+            assert(std::any_of(warnings.begin(), warnings.end(), [](const std::string& message) {
+                return message.find("The buffer was incompletely grabbed.") != std::string::npos
+                    && message.find("receivedBytes=") != std::string::npos;
+            }));
+        }
 
         // The same connection then captures a normal Single, with no failure.
         resetRun();
@@ -255,13 +302,13 @@ int main()
             std::lock_guard<std::mutex> lock(incompleteMutex);
             assert(failureReasons.empty());
             assert(finishedDelivered.has_value() && *finishedDelivered == 1U);
-            assert(finishedSequence > 0);
         }
         assert(imagesDelivered.load(std::memory_order_acquire) == 1);
+        assert(incompleteDelivered.load(std::memory_order_acquire) == 0);
         assert(camera.runtimeDiagnostics().delivered == 1U && camera.runtimeDiagnostics().failed == 0U);
 
         // Live under software trigger, one trigger at a time: each trigger yields exactly one
-        // result, so the three forced failures and the two successes are counted exactly.
+        // result, so the three incomplete and the two whole images are counted exactly.
         resetRun();
         setEnumFeature(camera, "TriggerSelector", "FrameStart");
         setEnumFeature(camera, "TriggerMode", "On");
@@ -273,34 +320,26 @@ int main()
             assert(started.started);
         }
         assert(camera.runtimeDiagnostics().grabbing);
-        for (int wanted = 1; wanted <= 3; ++wanted) {
-            sendSoftwareTrigger(camera);
-            // The CTest timeout ends a run in which no failed result arrives.
-            while (failuresReported.load(std::memory_order_acquire) < wanted)
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
-            assert(camera.runtimeDiagnostics().grabbing);
-            assert(camera.runtimeDiagnostics().failed == static_cast<std::uint64_t>(wanted));
-        }
-        for (int wanted = 1; wanted <= 2; ++wanted) {
+        for (int wanted = 1; wanted <= 5; ++wanted) {
             sendSoftwareTrigger(camera);
             // The CTest timeout ends a run in which no image arrives.
             while (imagesDelivered.load(std::memory_order_acquire) < wanted)
                 std::this_thread::sleep_for(std::chrono::milliseconds(5));
             assert(camera.runtimeDiagnostics().grabbing);
+            assert(incompleteDelivered.load(std::memory_order_acquire) == std::min(wanted, 3));
+            assert(camera.runtimeDiagnostics().failed == static_cast<std::uint64_t>(std::min(wanted, 3)));
         }
         // Stopping the capture adds no failure notification.
         camera.stop();
         {
             std::lock_guard<std::mutex> lock(incompleteMutex);
-            assert(failureReasons.size() == 3U);
-            for (const auto& reason : failureReasons)
-                assert(reason.find("The buffer was incompletely grabbed.") != std::string::npos);
+            assert(failureReasons.empty());
         }
-        assert(failuresReported.load(std::memory_order_acquire) == 3);
-        assert(imagesDelivered.load(std::memory_order_acquire) == 2);
+        assert(failuresReported.load(std::memory_order_acquire) == 0);
+        assert(imagesDelivered.load(std::memory_order_acquire) == 5);
         {
             const auto diagnostics = camera.runtimeDiagnostics();
-            assert(!diagnostics.grabbing && diagnostics.delivered == 2U && diagnostics.failed == 3U);
+            assert(!diagnostics.grabbing && diagnostics.delivered == 5U && diagnostics.failed == 3U);
         }
         // The fixed-buffer block below captures freely again.
         setEnumFeature(camera, "TriggerMode", "Off");
@@ -421,6 +460,36 @@ int main()
             std::this_thread::sleep_for(std::chrono::milliseconds(5));
         camera.stop();
         assert(releaseAllCalls.load() == 3);
+
+        // An incomplete image in one of the buffers is shown from there, like a whole one.
+        {
+            std::atomic<int> incompleteDeliveries{0};
+            const PylonGraphicsFrameAdapter adapter;
+            CameraFixedBufferHooks checking = hooks;
+            checking.deliver = [&](const Pylon::CGrabResultPtr& result, const std::size_t index,
+                                   const std::size_t sequence, const CameraCaptureFacts& facts) -> bool {
+                assert(result->GetBuffer() == fixedAddresses[index]);
+                if (facts.incomplete) {
+                    GraphicsFrameBuilder builder;
+                    std::optional<PylonImageRejection> rejection;
+                    assert(adapter.addDirectImageToBuilder(result, builder, facts, sequence, &rejection));
+                    assert(!rejection);
+                    checkIncompleteFrame(builder, facts, static_cast<const std::uint8_t*>(result->GetBuffer()));
+                    incompleteDeliveries.fetch_add(1, std::memory_order_acq_rel);
+                }
+                return false; // Nothing keeps the buffer.
+            };
+            camera.setFixedBufferHooks(checking);
+            forceFailedBuffers(camera, 1);
+            const auto started = camera.startAcquisition(CameraAcquisitionAction::Single);
+            assert(started.started);
+            // The CTest timeout ends a run in which the result does not arrive.
+            while (camera.runtimeDiagnostics().grabbing || incompleteDeliveries.load(std::memory_order_acquire) == 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            camera.stop();
+            assert(incompleteDeliveries.load(std::memory_order_acquire) == 1);
+            assert(releaseAllCalls.load() == 4);
+        }
         camera.setFixedBufferHooks({});
     }
 

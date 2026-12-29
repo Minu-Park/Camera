@@ -42,16 +42,50 @@ std::optional<double> readChunkFloat(GenApi::INodeMap& nodeMap, const char* name
     }
 }
 
+/** What arrived of the image of a failed 2D result. Nothing if there is no image to show. */
+std::optional<CameraIncompleteImage> incompleteImageOf(const CGrabResultPtr& grabResult) noexcept
+{
+    try{
+        const auto payloadType = grabResult->GetPayloadType();
+        if(grabResult->GrabSucceeded()
+            || (payloadType != PayloadType_Image && payloadType != PayloadType_ChunkData)
+            || !grabResult->GetBuffer() || !grabResult->GetWidth() || !grabResult->GetHeight()) return std::nullopt;
+        const auto received = (std::min)(grabResult->GetPayloadSize(), grabResult->GetBufferSize());
+        const auto whole = grabResult->GetImageSize();
+        if(!received || !whole || whole > grabResult->GetBufferSize()) return std::nullopt;
+        CameraIncompleteImage incomplete;
+        incomplete.receivedBytes = received;
+        // Chunk data follows the image, and pylon does not tell how much of it was to come.
+        if(payloadType == PayloadType_Image) incomplete.expectedBytes = whole;
+        return incomplete;
+    }catch(...){
+        return std::nullopt;
+    }
+}
+
+/** Lets @p image refer to the buffer of a result. pylon itself refuses to do this for a failed one. */
+void attachImage(CPylonImage& image, const CGrabResultPtr& grabResult, const bool incomplete)
+{
+    if(!incomplete){
+        image.AttachGrabResultBuffer(grabResult);
+        return;
+    }
+    image.AttachUserBuffer(grabResult->GetBuffer(), grabResult->GetBufferSize(), grabResult->GetPixelType(),
+        grabResult->GetWidth(), grabResult->GetHeight(), grabResult->GetPaddingX(),
+        static_cast<const IImage&>(grabResult).GetOrientation());
+}
+
 CameraCaptureFacts captureFactsFromGrabResult(const CGrabResultPtr& grabResult) noexcept
 {
     try{
-        if(!grabResult.IsValid() || !grabResult->GrabSucceeded()){
+        if(!grabResult.IsValid()){
             return {};
         }
         std::optional<std::int64_t> frameId;
         std::optional<std::int64_t> timestampTicks;
         std::optional<double> exposureTimeUs;
-        if(grabResult->IsChunkDataAvailable()){
+        // The chunks are the end of the buffer, which an incomplete result may not have received.
+        if(grabResult->GrabSucceeded() && grabResult->IsChunkDataAvailable()){
             auto& chunkNodeMap = grabResult->GetChunkDataNodeMap();
             frameId = readChunkInteger(chunkNodeMap, "ChunkFrameID");
             // Newer cameras expose the recommended Timestamp Value chunk; older cameras expose ChunkTimestamp.
@@ -848,8 +882,7 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, GrabFrameFailed
                     CameraSystem::syslog("Grab frame-failure callback failed.", true);
                 }
             };
-            const auto reportFrameFailure = [&](const std::string& cause) {
-                const bool terminal = progress.failedFrame();
+            const auto logFrameFailure = [&](const std::string& cause) {
                 _runFailed.store(progress.failed(), std::memory_order_relaxed);
                 if (CameraGrabDiagnostics::shouldReportFailure(progress.diagnosticEvents())) {
                     const auto cameraName = getConnectedCameraName();
@@ -857,6 +890,10 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, GrabFrameFailed
                         + (cameraName.empty() ? "<unknown>" : cameraName)
                         + " failureCount=" + std::to_string(progress.diagnosticEvents()) + ".", true);
                 }
+            };
+            const auto reportFrameFailure = [&](const std::string& cause) {
+                const bool terminal = progress.failedFrame();
+                logFrameFailure(cause);
                 if (terminal) {
                     failureReason = cause;
                     terminalFrameFailure = true;
@@ -894,9 +931,22 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, GrabFrameFailed
 
                 while(_isRunning.load(std::memory_order_acquire) && _deviceAvailable.load(std::memory_order_acquire) && _currentCamera.IsGrabbing()){
                     if(_currentCamera.RetrieveResult(1000, grabResult, Pylon::TimeoutHandling_Return)){
-                        if(grabResult->GrabSucceeded()){
+                        // A multipart result that failed has no components.
+                        const auto incomplete = _streamKind.load(std::memory_order_acquire) == StreamKind::MultiPart3D
+                            ? std::nullopt : incompleteImageOf(grabResult);
+                        std::string grabFailure;
+                        if(!grabResult->GrabSucceeded()){
+                            grabFailure = "Incomplete grab result errorCode=" + std::to_string(grabResult->GetErrorCode())
+                                + " description=" + std::string(grabResult->GetErrorDescription().c_str());
+                        }
+                        if(grabFailure.empty() || incomplete){
+                            if(incomplete){
+                                progress.incompleteFrame();
+                                logFrameFailure(grabFailure + " receivedBytes=" + std::to_string(incomplete->receivedBytes));
+                            }
                             auto seq = _frameSeq.fetch_add(1, std::memory_order_acq_rel) + 1;
                             auto captureFacts = captureFactsFromGrabResult(grabResult);
+                            captureFacts.incomplete = incomplete;
                             captureFacts.camera = _identity;
                             captureFacts.ticksPerSecond = _ticksPerSecond.load(std::memory_order_acquire);
                             const auto callbackStarted = std::chrono::steady_clock::now();
@@ -922,7 +972,7 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, GrabFrameFailed
                                     containerFailure = dispatchContainer(grabResult, seq, captureFacts);
                                 } else {
                                     CPylonImage image;
-                                    image.AttachGrabResultBuffer(grabResult);
+                                    attachImage(image, grabResult, incomplete.has_value());
                                     _runDelivered.fetch_add(1, std::memory_order_relaxed);
                                     dispatchCallbacks(_grabCallbackMutex, _grabCallbacks, image, seq, captureFacts);
                                 }
@@ -930,7 +980,7 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, GrabFrameFailed
                                 containerFailure = dispatchContainer(grabResult, seq, captureFacts);
                             }else{
                                 CPylonImage image;
-                                image.AttachGrabResultBuffer(grabResult);
+                                attachImage(image, grabResult, incomplete.has_value());
                                 _runDelivered.fetch_add(1, std::memory_order_relaxed);
                                 dispatchCallbacks(_grabCallbackMutex, _grabCallbacks, image, seq, captureFacts);
                             }
@@ -956,10 +1006,7 @@ bool Camera::grab(const size_t frames, GrabRunFinished finished, GrabFrameFailed
                                 break;
                             }
                         } else {
-                            const auto errorDescription = grabResult->GetErrorDescription();
-                            if (reportFrameFailure("Incomplete grab result errorCode="
-                                + std::to_string(grabResult->GetErrorCode())
-                                + " description=" + std::string(errorDescription.c_str()))) break;
+                            if (reportFrameFailure(grabFailure)) break;
                         }
                     } else {
                         progress.noResult();

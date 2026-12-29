@@ -15,6 +15,11 @@ inline void applyCapture(GraphicsCaptureInfo& capture, const CameraCaptureFacts&
     capture.camera.serialNumber = facts.camera.serialNumber;
     if (facts.exposureTimeUs)
         capture.attributes.setReal(GraphicsAttributeName::ExposureTime, *facts.exposureTimeUs, "us");
+    if (!facts.incomplete) return;
+    capture.attributes.setBoolean("incomplete", true);
+    capture.attributes.setInteger("receivedBytes", static_cast<std::int64_t>(facts.incomplete->receivedBytes), "B");
+    if (facts.incomplete->expectedBytes)
+        capture.attributes.setInteger("expectedBytes", static_cast<std::int64_t>(*facts.incomplete->expectedBytes), "B");
 }
 
 } // namespace CameraAdapterDetail

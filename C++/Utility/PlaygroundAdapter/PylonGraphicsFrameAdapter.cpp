@@ -421,6 +421,13 @@ struct Source2D
     bool located = true;
 };
 
+/** Bytes of a 2D image that arrived; an incomplete image has fewer than its buffer. */
+[[nodiscard]] std::size_t receivedBytes(const std::size_t bytes, const CameraCaptureFacts& capture) noexcept
+{
+    if (!capture.incomplete) return bytes;
+    return static_cast<std::size_t>((std::min<std::uint64_t>)(bytes, capture.incomplete->receivedBytes));
+}
+
 /** Retains the received bytes of a 2D image with the layout that pylon reports. */
 [[nodiscard]] Source2D retain2DSource(
     GraphicsFrameBuilder& builder, const CameraStereoPartView& part,
@@ -483,7 +490,7 @@ struct Source2D
         const auto planes = Pylon::IsPlanar(part.pixelType) ? Pylon::PlaneCount(part.pixelType) : 1U;
         if (sizes->stride < sizes->rowBytes)
             recordImageRejection(rejection, evidence, PylonImageRejection::Reason::InvalidStride);
-        else if (sizes->required > kSizeMax / planes || part.bytes < sizes->required * planes)
+        else if (!capture.incomplete && (sizes->required > kSizeMax / planes || part.bytes < sizes->required * planes))
             recordImageRejection(rejection, evidence, PylonImageRejection::Reason::TruncatedBytes);
     }
     if (!source.located) {
@@ -516,7 +523,7 @@ bool PylonGraphicsFrameAdapter::addDirectImageToBuilder(
     std::optional<PylonImageRejection>* rejection,
     const std::atomic<bool>* cancelled) const
 {
-    if (!result.IsValid() || !result->GrabSucceeded() || isCancelled(cancelled)) return false;
+    if (!result.IsValid() || (!result->GrabSucceeded() && !capture.incomplete) || isCancelled(cancelled)) return false;
     const auto payloadType = result->GetPayloadType();
     if (payloadType != Pylon::PayloadType_Image && payloadType != Pylon::PayloadType_ChunkData) return false;
     CameraStereoPartView part;
@@ -526,6 +533,7 @@ bool PylonGraphicsFrameAdapter::addDirectImageToBuilder(
     part.hasStride = result->GetStride(part.stride); part.paddingReported = true;
     if (!part.data || !part.bytes || part.bytes > result->GetBufferSize() || !part.width || !part.height)
         return false;
+    part.bytes = receivedBytes(part.bytes, capture);
     part.orientation = static_cast<const Pylon::IImage&>(result).GetOrientation();
     return convert2DPartToBuilder(part, builder, capture, frameSequence, rejection, cancelled, _sourceLayout);
 }
@@ -551,7 +559,7 @@ bool PylonGraphicsFrameAdapter::convertGraphicsImageToBuilder(
     const std::atomic<bool>* cancelled) const
 {
     CameraStereoPartView part;
-    part.data = image.GetBuffer(); part.bytes = image.GetImageSize();
+    part.data = image.GetBuffer(); part.bytes = receivedBytes(image.GetImageSize(), capture);
     part.width = image.GetWidth(); part.height = image.GetHeight();
     part.pixelType = image.GetPixelType(); part.valid = true;
     part.hasStride = image.GetStride(part.stride); part.padding = image.GetPaddingX(); part.paddingReported = true;

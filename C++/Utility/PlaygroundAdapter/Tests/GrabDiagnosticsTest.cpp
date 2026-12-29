@@ -31,6 +31,12 @@ int main()
     assert(goodSingle.deliveredFrame() && goodSingle.targetReached());
     assert(goodSingle.delivered() == 1U && goodSingle.failed() == 0U);
 
+    // An incomplete image counts as failed, and as the one delivered frame of a Single.
+    RunProgress incompleteSingle(1U);
+    incompleteSingle.incompleteFrame();
+    assert(incompleteSingle.failed() == 1U && incompleteSingle.diagnosticEvents() == 1U);
+    assert(incompleteSingle.deliveredFrame() && incompleteSingle.delivered() == 1U);
+
     RunProgress live(0U);
     assert(!live.failedFrame());
     live.noResult();

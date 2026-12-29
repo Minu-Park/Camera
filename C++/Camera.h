@@ -32,6 +32,12 @@ struct CameraIdentity {
     std::string model;
     std::string serialNumber;
 };
+/** @brief An image of which only a part arrived. pylon tells how many bytes did, not which ones. */
+struct CameraIncompleteImage {
+    std::uint64_t receivedBytes = 0;
+    /** Bytes of the whole image; unknown when other data follows the image in the buffer. */
+    std::optional<std::uint64_t> expectedBytes;
+};
 /** @brief What is known about the capture of one grab result; absent when the camera did not say. */
 struct CameraCaptureFacts {
     /** Native ChunkFrameID; zero is a valid identifier and negative sentinels are omitted. */
@@ -43,6 +49,8 @@ struct CameraCaptureFacts {
     /** Exposure time of this frame in microseconds. Only chunk data tells it. */
     std::optional<double> exposureTimeUs;
     CameraIdentity camera;
+    /** Present when the image did not arrive as a whole. Samples after receivedBytes have no value. */
+    std::optional<CameraIncompleteImage> incomplete;
 
     /**
      * @brief Applies the signed-chunk rule without borrowing the grab result.
@@ -83,7 +91,9 @@ struct CameraCaptureSettings {
 /** @brief Live producer counters for the Camera device statusbar. */
 struct CameraRuntimeDiagnostics {
     bool grabbing = false;
+    /** Frames that were passed on, incomplete images included. */
     std::uint64_t delivered = 0;
+    /** Results that pylon calls failed: frames without an image, and incomplete images. */
     std::uint64_t failed = 0;
 };
 /** @brief The acquisition action that owns AcquisitionMode and its frame count. */
@@ -117,7 +127,7 @@ struct CameraFixedBufferHooks {
     std::function<std::vector<void*>(std::size_t payloadBytes, std::size_t minimumBuffers,
                                      std::function<void(std::size_t)> releaseBuffer)> acquire;
     /**
-     * Delivers one successful 2D grab result residing in fixed buffer @p bufferIndex.
+     * Delivers one 2D grab result residing in fixed buffer @p bufferIndex; @p facts say whether it is incomplete.
      * Must return true if @p releaseBuffer(bufferIndex) will be called by the consumer; returning
      * false causes Camera to release the grab result immediately (re-queueing bufferIndex in pylon).
      */
