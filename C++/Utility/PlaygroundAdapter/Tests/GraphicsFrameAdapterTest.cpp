@@ -612,19 +612,10 @@ static void verifyPackedFrameDelivery(const PylonGraphicsFrameAdapter& adapter)
             assert(std::memcmp(source.payload.partBytes[0].data(), bytes, image.GetImageSize()) == 0);
             assert(out.payload.width == int(width) && out.payload.height == int(height));
             const auto reader = delivered->read(out.payload.channels[0]);
-            if (test.gigEPacked && width % 2U != 0U) {
-                // The SDK cannot decode a group that crosses an image-continuous row
-                // (GraphicsStandardChannels.h: locate() rejects ImageContinuous for
-                // width % groupPixels != 0). The original bytes stay exact.
-                assert(!reader);
-                assert(reader.problem() != nullptr
-                    && std::string(reader.problem()) == "a group of samples continues in the next row");
-            } else {
-                assert(reader);
-                for (unsigned y = 0; y < height; ++y)
-                    for (unsigned x = 0; x < width; ++x)
-                        assert(storedValue(reader, int(x), int(y)) == codeAt(y * width + x));
-            }
+            assert(reader && reader.isComplete());
+            for (unsigned y = 0; y < height; ++y)
+                for (unsigned x = 0; x < width; ++x)
+                    assert(storedValue(reader, int(x), int(y)) == codeAt(y * width + x));
         }
     }
 }
@@ -933,10 +924,10 @@ static void verifyBottomUpSamples(const PylonGraphicsFrameAdapter& adapter)
         const auto reader = readImageRole(*frame, view, GraphicsChannelRole::Mono);
         for (unsigned y = 0; y < 2U; ++y)
             for (unsigned x = 0; x < 3U; ++x)
-                assert(storedValue(reader, int(x), int(y)) == raw[y * 5U + x]);
+                assert(storedValue(reader, int(x), int(y)) == (y == 0U ? top : bottom)[x]);
         assert(std::memcmp(source.GetBuffer(), raw, sizeof(raw)) == 0);
     }
-    // Continuous packed rows are read in stored order, without repacking for bottom-up.
+    // Continuous packed rows of an upright image also begin at the last stored row.
     auto packed = Pylon::CPylonImage::Create(Pylon::PixelType_Mono12p, 3U, 2U, 0U, Pylon::ImageOrientation_BottomUp);
     std::size_t packedStride = 0U;
     assert(!packed.GetStride(packedStride));
@@ -962,8 +953,42 @@ static void verifyBottomUpSamples(const PylonGraphicsFrameAdapter& adapter)
     const auto packedReader = readImageRole(*packedFrame, packedView, GraphicsChannelRole::Mono);
     for (unsigned row = 0; row < 2U; ++row)
         for (unsigned x = 0; x < 3U; ++x)
-            assert(storedValue(packedReader, int(x), int(row)) == memoryCodes[row * 3U + x]);
+            assert(storedValue(packedReader, int(x), int(row)) == memoryCodes[(1U - row) * 3U + x]);
     assert(std::memcmp(packed.GetBuffer(), rawPacked, sizeof(rawPacked)) == 0);
+
+    // Each plane of a planar image is upright too.
+    std::uint8_t planes[12]{};
+    for (std::size_t i = 0; i < sizeof(planes); ++i) planes[i] = static_cast<std::uint8_t>(i + 1U);
+    CameraStereoPartView part;
+    part.valid = true; part.data = planes; part.bytes = sizeof(planes); part.width = 2U; part.height = 2U;
+    part.pixelType = Pylon::PixelType_RGB8planar;
+    part.orientation = Pylon::ImageOrientation_BottomUp;
+    GraphicsLocalFrameContextSource planarStorage;
+    const auto planar = adapter.convertImageViewFrame(part, planarStorage, 1112U);
+    assert(planar && planar->hasImage());
+    const auto& planarView = imageById(*planar, "image");
+    const auto green = readImageRole(*planar, planarView, GraphicsChannelRole::Green);
+    assert(storedValue(green, 0, 0) == 7.0 && storedValue(green, 1, 0) == 8.0 && storedValue(green, 0, 1) == 5.0);
+
+    // Pixel pairs that cross the rows of an odd width cannot be reversed. An image upside down would be wrong.
+    const std::uint8_t pairs[9]{};
+    part = {};
+    part.valid = true; part.data = pairs; part.bytes = sizeof(pairs); part.width = 3U; part.height = 2U;
+    part.pixelType = Pylon::PixelType_Mono12packed;
+    part.orientation = Pylon::ImageOrientation_BottomUp;
+    std::optional<PylonImageRejection> refused;
+    const auto original = adapter.convertImageViewFrame(part, planarStorage, 1113U, &refused);
+    assert(original && !original->hasImage() && original->sourceComponents().size() == 1U);
+    assert(refused && refused->reason == PylonImageRejection::Reason::UnsupportedFormat);
+
+    // A planar image without the bytes of its last plane keeps the original only.
+    part = {};
+    part.valid = true; part.data = planes; part.bytes = 8U; part.width = 2U; part.height = 2U;
+    part.pixelType = Pylon::PixelType_RGB8planar;
+    refused.reset();
+    const auto short2 = adapter.convertImageViewFrame(part, planarStorage, 1114U, &refused);
+    assert(short2 && !short2->hasImage() && short2->sourceComponents().front().payload.partBytes[0].size() == 8U);
+    assert(refused && refused->reason == PylonImageRejection::Reason::TruncatedBytes);
 }
 
 
@@ -1039,7 +1064,6 @@ static void verify2DRejectionsAndStorage(const PylonGraphicsFrameAdapter& adapte
         assert(!adapter.convertGraphicsImageFrame(Pylon::CPylonImage{}, {}, localSource, 71U, &rejection));
         assert(rejection && rejection->reason == PylonImageRejection::Reason::MissingBytes);
         assert(rejection->frameSequence == 71U);
-        assert(rejection->conversion == PylonImageRejection::Conversion::None);
     }
     // Storage is now obtained at publish; a refused allocation drops the frame there.
     {
@@ -1350,6 +1374,64 @@ static void verifyStereoMultipart(const PylonGraphicsFrameAdapter& adapter)
         assert(std::abs(physicalValue(*frame, range.payload.x, 0, 1) - (-0.03)) < 1e-6);
         assert(std::abs(physicalValue(*frame, range.payload.y, 0, 1)) < 1e-7);
         assert(range.payload.rangeField.id == "basler.depth" && range.payload.rangeField.bitsPerSample == 16U);
+    }
+    // A calibrated depth that is not above zero is no measurement.
+    {
+        const std::uint16_t depthValues[] = {0, 2, 4, 6};
+        auto depthPart = makeStereoPart(depthValues, sizeof(depthValues), Pylon::PixelType_Coord3D_C16, 2, 2, 4,
+            0U, Pylon::ComponentType_Range);
+        auto depthProfile = profile;
+        depthProfile.coordinateScale = 0.5; depthProfile.coordinateOffset = -2.0; depthProfile.focalLength = 100.0;
+        CameraStereoParts input;
+        input.range = depthPart;
+        input.originals = {depthPart};
+        const auto frame = adapter.convertStereoParts(input, depthProfile, storage, 1114U);
+        assert(frame && frame->hasRangeFrame());
+        const auto& range = firstRange(*frame);
+        assert(range.payload.z.validity && range.payload.z.samples.componentId == "source-part-0");
+        assert(!hasPhysical(*frame, range.payload.z, 0, 0) && !hasPhysical(*frame, range.payload.z, 1, 0));
+        assert(!hasPhysical(*frame, range.payload.z, 0, 1) && physicalValue(*frame, range.payload.z, 1, 1) == 1.0);
+        assert(!hasPhysical(*frame, range.payload.x, 0, 1) && hasPhysical(*frame, range.payload.x, 1, 1));
+    }
+    // An intensity or color image of another size gives each range pixel its nearest original number.
+    {
+        const std::uint16_t large[] = {1000, 1001, 1002, 1003, 1010, 1011, 1012, 1013,
+                                       1020, 1021, 1022, 1023, 1030, 1031, 1032, 60033};
+        auto input = parts;
+        input.intensity = makeStereoPart(large, sizeof(large), Pylon::PixelType_Mono16, 4, 4, 8,
+            1U, Pylon::ComponentType_Intensity);
+        input.originals = {xyzPart, input.intensity, confidencePart};
+        const auto frame = adapter.convertStereoParts(input, profile, storage, 1115U);
+        assert(frame && frame->hasRangeFrame());
+        const auto& range = firstRange(*frame);
+        assert(range.payload.intensity.samples.componentId == "range.samples");
+        assert(frame->read(range.payload.intensity).samples().channel().bits == 16U);
+        assert(physicalValue(*frame, range.payload.intensity, 0, 0) == 1000.0);
+        assert(physicalValue(*frame, range.payload.intensity, 1, 0) == 1002.0);
+        assert(physicalValue(*frame, range.payload.intensity, 0, 1) == 1020.0);
+        assert(physicalValue(*frame, range.payload.intensity, 1, 1) == 1022.0);
+        assert(range.descriptor.derivedFromSources.size() == 1U
+            && range.descriptor.derivedFromSources.front().sourceComponentId == "source-part-1");
+        assert(imageById(*frame, "image").payload.width == 4);
+
+        // Without all of its bytes there is no number for some pixels, so the range gets none.
+        input.intensity.bytes = 8U;
+        input.originals = {xyzPart, input.intensity, confidencePart};
+        const auto incomplete = adapter.convertStereoParts(input, profile, storage, 1116U);
+        assert(incomplete && incomplete->hasRangeFrame() && !firstRange(*incomplete).payload.intensity);
+
+        const std::uint8_t pixels[] = {1, 2, 3, 4, 5, 6, 7, 8};
+        input.intensity = makeStereoPart(pixels, sizeof(pixels), Pylon::PixelType_RGBA8packed, 2, 1, 8,
+            1U, Pylon::ComponentType_Intensity);
+        input.originals = {xyzPart, input.intensity, confidencePart};
+        const auto colored = adapter.convertStereoParts(input, profile, storage, 1117U);
+        assert(colored && colored->hasRangeFrame());
+        const auto& color = firstRange(*colored).payload.color;
+        assert(color);
+        const auto red = colored->read(color.red);
+        const auto blue = colored->read(color.blue);
+        assert(storedValue(red, 0, 0) == 1.0 && storedValue(red, 1, 1) == 5.0);
+        assert(storedValue(blue, 0, 1) == 3.0 && storedValue(blue, 1, 0) == 7.0);
     }
     // Stereo ace disparity: depth and derived X/Y stay computed.
     {
@@ -2456,14 +2538,14 @@ static void verifyFixedBuffers(const PylonGraphicsFrameAdapter& adapter)
         GraphicsFrameError emptyError = GraphicsFrameError::None;
         std::optional<PylonRangeRejection> emptyRejection;
         emptyProfile.family = PylonScene3DProfile::DeviceFamily::Blaze;
-        assert(!adapter.convertGraphicsFrame(emptyContainer, {}, emptyProfile, emptySource, 0U, nullptr,
+        assert(!adapter.convertGraphicsFrame(emptyContainer, {}, emptyProfile, emptySource, 0U,
             &emptyRejection, &emptyError).has_value());
         for (const auto family : {PylonScene3DProfile::DeviceFamily::StereoMini,
                                   PylonScene3DProfile::DeviceFamily::StereoAce}) {
             emptyProfile.family = family;
             emptyError = GraphicsFrameError::None;
             emptyRejection.reset();
-            assert(!adapter.convertGraphicsFrame(emptyContainer, {}, emptyProfile, emptySource, 0U, nullptr,
+            assert(!adapter.convertGraphicsFrame(emptyContainer, {}, emptyProfile, emptySource, 0U,
                 &emptyRejection, &emptyError).has_value());
             assert(emptySource.calls == 0U);
             assert(emptyError == GraphicsFrameError::InvalidInput);

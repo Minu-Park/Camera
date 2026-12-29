@@ -257,6 +257,28 @@ inline void describePylonSourceLayout(GraphicsSampleComponentLayout& layout,
     return layout;
 }
 
+/**
+ * Describes the samples of a bottom-up image from its last stored row to its first, so that the image is upright and the
+ * received bytes stay as they are. False when the rows cannot be reversed; the layout is unchanged then.
+ */
+[[nodiscard]] inline bool describeBottomUpRows(GraphicsSampleComponentLayout& layout)
+{
+    auto stored = graphicsChannelLayout(layout);
+    if (stored.problem != nullptr || stored.channels.empty() || stored.height == 0U) return false;
+    for (auto& channel : stored.channels) {
+        if (!channel.position || channel.position->continuousRows || channel.rowsPerSample != 1U) return false;
+        auto& position = *channel.position;
+        position.firstBit += (stored.height - 1U) * static_cast<std::uint64_t>(position.rowStepBits);
+        position.rowStepBits = -position.rowStepBits;
+    }
+    // A standard format describes its rows from the top down.
+    layout.standardLayoutFormat.reset();
+    for (auto& part : layout.parts) part.standardLayoutFormat.reset();
+    layout.channels = std::move(stored.channels);
+    layout.mosaic = std::move(stored.mosaic);
+    return true;
+}
+
 /** Adapter-owned metadata-only scratch. Never retains source pointers or
  * samples. A concurrent or nested call uses its own local descriptor instead
  * of waiting or overwriting an in-use scratch. The builder copies the layout

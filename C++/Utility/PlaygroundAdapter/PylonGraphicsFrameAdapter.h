@@ -66,7 +66,6 @@ public:
         GraphicsFrameBuilder& builder,
         const CameraCaptureFacts& capture = {},
         std::uint64_t frameSequence = 0U,
-        std::optional<PylonImageRejection>* imageRejection = nullptr,
         std::optional<PylonRangeRejection>* rangeRejection = nullptr,
         const std::atomic<bool>* cancelled = nullptr,
         PylonFrameAnomalies* anomalies = nullptr) const;
@@ -108,7 +107,6 @@ public:
         const PylonScene3DProfile& profile,
         GraphicsFrameContextSource& contextSource,
         std::uint64_t frameSequence = 0U,
-        std::optional<PylonImageRejection>* imageRejection = nullptr,
         std::optional<PylonRangeRejection>* rangeRejection = nullptr,
         GraphicsFrameError* storageError = nullptr,
         const std::atomic<bool>* cancelled = nullptr,

@@ -83,8 +83,7 @@ struct Coord3DPoint
     const std::uint64_t frameSequence,
     const PylonRangeRejection::Reason reason,
     const std::uint64_t minimumRowBytes = 0U,
-    const std::uint64_t effectiveStride = 0U,
-    const std::uint64_t requestedStorageBytes = 0U)
+    const std::uint64_t effectiveStride = 0U)
 {
     PylonRangeRejection evidence;
     evidence.reason = reason;
@@ -102,7 +101,6 @@ struct Coord3DPoint
     {
         evidence.requiredBytes = requiredStride * evidence.height;
     }
-    evidence.requestedStorageBytes = requestedStorageBytes;
     return evidence;
 }
 
@@ -204,7 +202,6 @@ bool buildBlazeToBuilder(
     const auto rangeOriginal = originalPart(coordinate);
     const auto intensityOriginal = originalPart(scalarPart(source.intensity, source.intensity.partIndex));
     const auto confidenceOriginal = originalPart(scalarPart(source.confidence, source.confidence.partIndex));
-    const auto rangeSourceId = CameraAdapterDetail::pylonPartId(rangeOriginal, "range");
     // The documented native blaze Coord3D_ABC32f format supplies Cartesian XYZ
     // in millimeters. This describes the selected original's fixed meaning,
     // not a capture-time query of the SFNC settings or invalid-data marker.

@@ -78,13 +78,7 @@ struct CallbackGuard {
     case Reason::InvalidDimensions: return "image dimensions are invalid";
     case Reason::UnsupportedFormat: return "image pixel format is not supported natively";
     case Reason::InvalidStride: return "image stride is invalid";
-    case Reason::StrideBelowMinimum: return "image stride is below the row size";
-    case Reason::ExtentOverflow: return "image extent is too large";
     case Reason::TruncatedBytes: return "image bytes are truncated";
-    case Reason::OddWidth: return "image width is odd for its format";
-    case Reason::UnsupportedConversion: return "image format conversion failed";
-    case Reason::StorageRefused: return "frame storage was refused";
-    case Reason::NoImage: break;
     }
     return "no image was produced";
 }
@@ -97,15 +91,11 @@ struct CallbackGuard {
     case Reason::MissingData: return "range data is missing";
     case Reason::InvalidDimensions: return "range dimensions are invalid";
     case Reason::UnsupportedFormat: return "range format is not supported";
-    case Reason::InvalidLayout: return "range layout is invalid";
     case Reason::StrideBelowMinimum: return "range stride is below the row size";
     case Reason::TruncatedData: return "range data is truncated";
     case Reason::MissingCalibration: return "range calibration is missing";
     case Reason::InvalidCalibration: return "range calibration is invalid";
-    case Reason::UnsupportedGeometry: return "range geometry is not supported";
-    case Reason::UnsupportedUnit: return "range unit is not supported";
     case Reason::SizeLimitExceeded: return "range size limit exceeded";
-    case Reason::StorageRefused: return "frame storage was refused";
     }
     return "range assembly failed";
 }
@@ -408,14 +398,12 @@ private:
 
     void logImageRejection(const PylonImageRejection& evidence)
     {
-        if (evidence.reason == PylonImageRejection::Reason::StorageRefused) return; // deliver() reports it.
         log(LogLevel::Warning,
             "Camera image frame anomaly: " + std::string(imageReasonText(evidence.reason)) + ".");
     }
 
     void logRangeRejection(const PylonRangeRejection& evidence)
     {
-        if (evidence.reason == PylonRangeRejection::Reason::StorageRefused) return; // deliver() reports it.
         log(LogLevel::Warning,
             "Camera range frame anomaly: " + std::string(rangeReasonText(evidence.reason)) + ".");
     }
@@ -431,13 +419,11 @@ private:
             bool added = false;
             if (isMultiPart) {
                 const auto container = result->GetDataContainer();
-                std::optional<PylonImageRejection> imageRejection;
                 std::optional<PylonRangeRejection> rangeRejection;
                 PylonFrameAnomalies anomalies;
                 added = _adapter.convertGraphicsFrameToBuilder(
                     container, profile, builder, facts, sequence,
-                    &imageRejection, &rangeRejection, &_cancelled, &anomalies);
-                if (imageRejection) logImageRejection(*imageRejection);
+                    &rangeRejection, &_cancelled, &anomalies);
                 if (anomalies.count > 0) {
                     for (std::size_t i = 0; i < anomalies.count; ++i) logRangeRejection(anomalies.entries[i]);
                     for (std::size_t reason = 0; reason < anomalies.overflowByReason.size(); ++reason) {
@@ -524,13 +510,11 @@ private:
         try {
             const PylonScene3DProfile profile = _camera->scene3DProfile();
             GraphicsFrameBuilder builder = frameBuilder();
-            std::optional<PylonImageRejection> imageRejection;
             std::optional<PylonRangeRejection> rangeRejection;
             PylonFrameAnomalies anomalies;
             const bool added = _adapter.convertGraphicsFrameToBuilder(
                 container, profile, builder, facts, sequence,
-                &imageRejection, &rangeRejection, &_cancelled, &anomalies);
-            if (imageRejection) logImageRejection(*imageRejection);
+                &rangeRejection, &_cancelled, &anomalies);
             if (anomalies.count > 0) {
                 for (std::size_t i = 0; i < anomalies.count; ++i) logRangeRejection(anomalies.entries[i]);
                 for (std::size_t reason = 0; reason < anomalies.overflowByReason.size(); ++reason) {
