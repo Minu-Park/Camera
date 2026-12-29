@@ -1,5 +1,11 @@
 ## Unreleased
 
+- Deliver the original pylon samples and let images and Ranges refer to them. Nothing is unpacked, converted, cropped or filled with zeros:
+  - Every standard pylon 2D format is shown from its original samples, YUV422, planar RGB and `Mono8signed` included. Images with an odd width keep their last column.
+  - Depth and X/Y keep the type of the device or are computed in double precision. 16-bit intensity and color keep all bits.
+  - Samples that did not arrive are invalid instead of zero. A row stride shorter than its row, or a planar image without its last plane, leaves only the original.
+  - An intensity image of another size than the depth is no longer put into the Range.
+
 - Preserve the pylon-reported Intensity, Range, Confidence and Disparity roles on their original source components, independently of pixel format and derived presentations. Unreported component roles stay unspecified.
 
 - End a Single capture at once with pylon's reason when an image is incompletely grabbed, and count each such image as failed in Live while capturing goes on.
@@ -8,9 +14,9 @@
 
 - Do not admit an empty Stereo selection solely because a nonselected original component is readable; selected raw-only and partial image or range frames remain deliverable.
 
-- Preserve the SDK-reported pylon pixel identity, exact original readable bytes, physical layout and multipart component information in the frame's canonical source contract. Standard-compatible views share those samples; explicit conversions and calibrated Range outputs retain source lineage, and unqualified formats remain raw instead of being presented as another pixel type. Preserve available multipart source IDs, ROI offsets and vertical padding; normalize derived presentations of bottom-up SDK images without altering their original samples. Reuse adapter-owned metadata descriptors without retaining SDK sample pointers.
+- Preserve the SDK-reported pylon pixel identity, exact original readable bytes, physical layout and multipart component information in the source components of the frame, with available multipart source IDs, ROI offsets and vertical padding. A format without a known layout stays an original component instead of being presented as another pixel type.
 
-- Receive images straight into Playground's frame memory. pylon writes unpacked images where they are shown, so they are not copied any more. Images that need a conversion are still written once.
+- Receive images straight into Playground's frame memory. pylon writes images where they are shown, so they are not copied any more.
 
 - Give each frame the number that the camera sends as chunk data. Playground numbers the frames of a camera without that chunk.
 
