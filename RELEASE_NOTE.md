@@ -2,9 +2,9 @@
 
 - Deliver the original pylon samples and let images and Ranges refer to them. Nothing is unpacked, converted, cropped or filled with zeros:
   - Every standard pylon 2D format is shown from its original samples, YUV422, planar RGB and `Mono8signed` included. Images with an odd width keep their last column.
-  - Depth and X/Y keep the type of the device or are computed in double precision. 16-bit intensity and color keep all bits.
+  - Coordinates that the device delivers keep their type, with scale and offset in double precision. Depth from disparity and X/Y from the camera model are calculated in double precision and stored as Float32, which is much finer than the 16-bit disparity. 16-bit intensity keeps all bits.
   - Samples that did not arrive are invalid instead of zero. A row stride shorter than its row, or a planar image without its last plane, leaves only the original.
-  - An intensity image of another size than the depth is no longer put into the Range.
+  - An intensity image of another size than the depth still gives each point its nearest sample, but only when the image is complete.
 
 - Preserve the pylon-reported Intensity, Range, Confidence and Disparity roles on their original source components, independently of pixel format and derived presentations. Unreported component roles stay unspecified.
 
