@@ -49,7 +49,10 @@ struct CameraCaptureFacts {
     /** Exposure time of this frame in microseconds. Only chunk data tells it. */
     std::optional<double> exposureTimeUs;
     CameraIdentity camera;
-    /** Present when the image did not arrive as a whole. Samples after receivedBytes have no value. */
+    /**
+     * Present when the image did not arrive as a whole. pylon counts the bytes that arrived; it does not say which ones.
+     * Those after receivedBytes certainly have no value, but bytes can also be missing before. Check this before measuring.
+     */
     std::optional<CameraIncompleteImage> incomplete;
 
     /**
@@ -190,7 +193,10 @@ public:
     std::vector<CameraDeviceDescriptor> deviceCatalog(bool refresh) const;
     /** @brief Reports one grab worker ending, why it ended, and whether a stop was requested. */
     using GrabRunFinished = std::function<void(std::size_t delivered, bool stoppedByRequest, const std::string& reason)>;
-    /** @brief Reports one failed returned frame, not a receive timeout or consumer rejection. */
+    /**
+     * @brief Reports one returned result that no grab callback got: pylon calls it failed, and it has no image.
+     * An incomplete 2D image goes to the GrabCallback instead. A receive timeout or a consumer rejection is not reported.
+     */
     using GrabFrameFailed = std::function<void(const std::string& reason)>;
     /** @brief Receives a physical-removal notification with the connected camera name. */
     using DeviceRemovedCallback = std::function<void(const std::string& cameraName)>;
@@ -210,7 +216,8 @@ public:
     using GrabCallback = std::function<void(const CPylonImage&, size_t frame, const CameraCaptureFacts& facts)>;
     /**
      * @brief Registers a callback for 2D grab results.
-     * @param cb Callback invoked for every successfully grabbed 2D frame.
+     * @param cb Callback invoked for every 2D image, incomplete ones included: CameraCaptureFacts::incomplete is set
+     * for them, and GrabFrameFailed is not called. Diagnostics count such an image as delivered and as failed.
      * @return Callback identifier that can be passed to `deregisterGrabCallback()`.
      */
     CallbackId registerGrabCallback(GrabCallback cb);
@@ -228,7 +235,8 @@ public:
     using Grab3DCallback = std::function<void(const Pylon::CPylonDataContainer&, size_t frame, const CameraCaptureFacts& facts)>;
     /**
      * @brief Registers a callback for 3D grab results.
-     * @param cb Callback invoked for every successfully grabbed 3D container.
+     * @param cb Callback invoked for every successfully grabbed 3D container. A failed one has no data and goes to
+     * GrabFrameFailed.
      * @return Callback identifier that can be passed to `deregisterGrab3DCallback()`.
      */
     CallbackId registerGrab3DCallback(Grab3DCallback cb);
@@ -258,8 +266,8 @@ public:
      * @param finished Called once on the grab worker; may be empty. A refused start does not call it.
      */
     CameraAcquisitionStart startAcquisition(CameraAcquisitionAction action, GrabRunFinished finished);
-    /** Also reports failed returned frames from the same grab worker. Single
-     * reports its failed result after native cleanup and before finished. */
+    /** Also reports results without an image from the same grab worker, see GrabFrameFailed. Single
+     * reports such a result after native cleanup and before finished. */
     CameraAcquisitionStart startAcquisition(CameraAcquisitionAction action, GrabRunFinished finished,
                                            GrabFrameFailed frameFailed);
     /** @brief Copies cached Single availability without an SDK wait. */
