@@ -51,7 +51,8 @@ struct CameraCaptureFacts {
     CameraIdentity camera;
     /**
      * Present when the image did not arrive as a whole. pylon counts the bytes that arrived; it does not say which ones.
-     * Those after receivedBytes certainly have no value, but bytes can also be missing before. Check this before measuring.
+     * The image is shown up to receivedBytes, but which of its samples are measured is not known. Check this before
+     * measuring.
      */
     std::optional<CameraIncompleteImage> incomplete;
 
