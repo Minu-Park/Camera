@@ -229,7 +229,7 @@ public:
     {
         ++calls;
         requestedBytes = bytes;
-        if (error != GraphicsFrameError::None) return error;
+        if (error != GraphicsFrameError::NoError) return error;
         return context;
     }
     std::shared_ptr<GraphicsFrameContentPool> contentPool() const noexcept override
@@ -237,7 +237,7 @@ public:
         return context.contentPool();
     }
     GraphicsFrameContext context;
-    GraphicsFrameError error = GraphicsFrameError::None;
+    GraphicsFrameError error = GraphicsFrameError::NoError;
     std::size_t calls = 0;
     std::size_t requestedBytes = 0;
 };
@@ -430,10 +430,10 @@ static void verifyBayer8FrameDelivery(const PylonGraphicsFrameAdapter& adapter)
 
         TrackedContextSource storage(GraphicsFrameContext::local());
         std::optional<PylonImageRejection> diagnostic;
-        GraphicsFrameError error = GraphicsFrameError::None;
+        GraphicsFrameError error = GraphicsFrameError::NoError;
         const auto delivered = adapter.convertGraphicsImageFrame(
             image, {}, storage, 101U, &diagnostic, &error);
-        assert(delivered && delivered->hasImage() && error == GraphicsFrameError::None && !diagnostic);
+        assert(delivered && delivered->hasImage() && error == GraphicsFrameError::NoError && !diagnostic);
         assert(delivered->sourceComponents().size() == 1U && delivered->images().size() == 1U);
         const auto& source = sourceById(*delivered, "source-image");
         const auto& out = imageById(*delivered, "image");
@@ -836,9 +836,9 @@ static void verify2DMalformedParts(const PylonGraphicsFrameAdapter& adapter)
                             const std::optional<PylonImageRejection::Reason> reason) {
         part.bytes = bytes; part.stride = stride; part.pixelType = type;
         std::optional<PylonImageRejection> diagnostic;
-        GraphicsFrameError error = GraphicsFrameError::None;
+        GraphicsFrameError error = GraphicsFrameError::NoError;
         const auto frame = adapter.convertImageViewFrame(part, tracked, 100U, &diagnostic, &error);
-        assert(frame && frame->hasImage() && error == GraphicsFrameError::None);
+        assert(frame && frame->hasImage() && error == GraphicsFrameError::NoError);
         assert(diagnostic.has_value() == reason.has_value());
         if (reason) assert(diagnostic->reason == *reason);
         return frame;
@@ -882,9 +882,9 @@ static void verify2DMalformedParts(const PylonGraphicsFrameAdapter& adapter)
         part.width = 0; part.height = 0; part.bytes = 4; part.hasStride = false; part.stride = 0;
         part.pixelType = Pylon::PixelType_Mono8;
         std::optional<PylonImageRejection> degenerate;
-        GraphicsFrameError error = GraphicsFrameError::None;
+        GraphicsFrameError error = GraphicsFrameError::NoError;
         const auto raw = adapter.convertImageViewFrame(part, tracked, 102U, &degenerate, &error);
-        assert(raw && !raw->hasImage() && error == GraphicsFrameError::None);
+        assert(raw && !raw->hasImage() && error == GraphicsFrameError::NoError);
         assert(raw->sourceComponents().size() == 1U);
         assert(degenerate && degenerate->reason == PylonImageRejection::Reason::InvalidDimensions);
         const auto& original = sourceById(*raw, "source-image");
@@ -1072,7 +1072,7 @@ static void verify2DRejectionsAndStorage(const PylonGraphicsFrameAdapter& adapte
         assert(adapter.convertGraphicsImageToBuilder(source, refusedBuilder, {}, 44U));
         const auto published = refusedBuilder.publish();
         assert(!published && published.error() == GraphicsFrameError::Allocation);
-        GraphicsFrameError error = GraphicsFrameError::None;
+        GraphicsFrameError error = GraphicsFrameError::NoError;
         auto refusedSource = TrackedContextSource(refusedContext);
         assert(!adapter.convertGraphicsImageFrame(source, {}, refusedSource, 45U, nullptr, &error));
         assert(error == GraphicsFrameError::Allocation);
@@ -1121,21 +1121,21 @@ static void verifyCancellationAndSteadyState(const PylonGraphicsFrameAdapter& ad
 
     {
         TrackedContextSource tracked(GraphicsFrameContext::local());
-        GraphicsFrameError error = GraphicsFrameError::None;
+        GraphicsFrameError error = GraphicsFrameError::NoError;
         auto converted = adapter.convertGraphicsImageFrame(source, {}, tracked, 90U, nullptr, &error);
         assert(converted && converted->hasImage());
         assert(tracked.calls == 1U && tracked.requestedBytes == source.GetImageSize());
         assert(converted->sourceComponents().size() == 1U);
         tracked.error = GraphicsFrameError::NoReadyCredit;
-        error = GraphicsFrameError::None;
+        error = GraphicsFrameError::NoError;
         assert(!adapter.convertGraphicsImageFrame(source, {}, tracked, 91U, nullptr, &error));
         assert(error == GraphicsFrameError::NoReadyCredit && tracked.calls == 2U);
         tracked.error = GraphicsFrameError::Disconnected;
-        error = GraphicsFrameError::None;
+        error = GraphicsFrameError::NoError;
         assert(!adapter.convertGraphicsImageFrame(source, {}, tracked, 92U, nullptr, &error));
         assert(error == GraphicsFrameError::Disconnected && tracked.calls == 3U);
         std::atomic<bool> cancelled{true};
-        error = GraphicsFrameError::None;
+        error = GraphicsFrameError::NoError;
         assert(!adapter.convertGraphicsImageFrame(source, {}, tracked, 93U, nullptr, &error, &cancelled));
         assert(error == GraphicsFrameError::Disconnected && tracked.calls == 3U);
     }
@@ -1149,7 +1149,7 @@ static void verifyCancellationAndSteadyState(const PylonGraphicsFrameAdapter& ad
             return memory;
         });
         TrackedContextSource tracked(context);
-        GraphicsFrameError error = GraphicsFrameError::None;
+        GraphicsFrameError error = GraphicsFrameError::NoError;
         auto frame = adapter.convertGraphicsImageFrame(source, {}, tracked, 94U, nullptr, &error, &cancelled);
         assert(!frame && error == GraphicsFrameError::Disconnected);
         assert(tracked.calls == 1U && released.expired());
@@ -1607,7 +1607,7 @@ static void verifyStereoSelectionAdmission(const PylonGraphicsFrameAdapter& adap
             if (ace) input.range = alternate; else input.disparity = alternate;
             if (reportedInventory) input.originals = {alternate, confidencePart};
             BudgetSource noSamples;
-            GraphicsFrameError error = GraphicsFrameError::None;
+            GraphicsFrameError error = GraphicsFrameError::NoError;
             PylonFrameAnomalies anomalies;
             std::optional<PylonRangeRejection> first;
             const auto none = adapter.convertStereoParts(input, profile, noSamples, 1114U, &first, &error, nullptr, &anomalies);
@@ -1620,9 +1620,9 @@ static void verifyStereoSelectionAdmission(const PylonGraphicsFrameAdapter& adap
                 partial.intensity = *selected;
                 if (reportedInventory) partial.originals.push_back(*selected);
                 BudgetSource admitted;
-                error = GraphicsFrameError::None;
+                error = GraphicsFrameError::NoError;
                 const auto frame = adapter.convertStereoParts(partial, profile, admitted, 1115U, nullptr, &error);
-                assert(frame && !frame->hasRangeFrame() && error == GraphicsFrameError::None);
+                assert(frame && !frame->hasRangeFrame() && error == GraphicsFrameError::NoError);
                 assert(admitted.calls == 1U && admitted.allocator->reserves == 1U);
                 assert(frame->sourceComponents().size() == (reportedInventory ? 3U : 2U));
                 const auto selectedId = "source-part-" + std::to_string(selected->index);
@@ -2006,7 +2006,7 @@ static void verifyCaptureFacts(const PylonGraphicsFrameAdapter& adapter)
         auto emptyFrame = adapter.convertGraphicsImageFrame(source, {}, localSource, 100U);
         assert(emptyFrame && emptyFrame->hasImage());
         assert(emptyFrame->metadata().frameId.empty() && !emptyFrame->metadata().frameIndex);
-        assert(imageById(*emptyFrame, "image").descriptor.capture.time.clock == GraphicsClock::None);
+        assert(imageById(*emptyFrame, "image").descriptor.capture.time.clock == GraphicsClock::NoClock);
     }
     {
         const auto maximum = CameraCaptureFacts::fromChunkValues(
@@ -2058,7 +2058,7 @@ static void verifyCaptureFacts(const PylonGraphicsFrameAdapter& adapter)
         assert(bare);
         const auto& capture = imageById(*bare, "image").descriptor.capture;
         assert(capture.camera.serialNumber == "24012345" && capture.attributes.empty());
-        assert(capture.time.clock == GraphicsClock::None);
+        assert(capture.time.clock == GraphicsClock::NoClock);
     }
     // Settings that the camera refuses to tell stay unknown and never keep a capture from starting.
     {
@@ -2424,9 +2424,9 @@ static void verifyFixedBuffers(const PylonGraphicsFrameAdapter& adapter)
                 parts.intensity = mode == 0 ? part(mono, sizeof(mono), Pylon::PixelType_Mono8, 2)
                                             : part(rgb, sizeof(rgb), Pylon::PixelType_RGB8packed, 6);
                 BudgetSource budget;
-                GraphicsFrameError error = GraphicsFrameError::None;
+                GraphicsFrameError error = GraphicsFrameError::NoError;
                 auto frame = adapter.convertStereoParts(parts, stereo, budget, 100U, nullptr, &error);
-                assert(frame && frame->hasImage() && frame->hasRangeFrame() && error == GraphicsFrameError::None);
+                assert(frame && frame->hasImage() && frame->hasRangeFrame() && error == GraphicsFrameError::NoError);
                 assert(budget.calls == 1U && budget.requested == budget.allocator->used);
                 assert(budget.allocator->reserves == 1U);
                 assert((frame->images().front().descriptor.registration == GraphicsImageRegistration::RegisteredToRange)
@@ -2449,7 +2449,7 @@ static void verifyFixedBuffers(const PylonGraphicsFrameAdapter& adapter)
                 std::optional<GraphicsFrame> frame;
                 PylonFrameAnomalies anomalies;
                 std::optional<PylonRangeRejection> first;
-                GraphicsFrameError error = GraphicsFrameError::None;
+                GraphicsFrameError error = GraphicsFrameError::NoError;
                 std::size_t calls = 0U;
             };
             const auto run = [&](const CameraStereoParts& input, std::uint64_t sequence,
@@ -2525,7 +2525,7 @@ static void verifyFixedBuffers(const PylonGraphicsFrameAdapter& adapter)
             {
                 BudgetSource shortBudget;
                 shortBudget.shortage = 1U;
-                GraphicsFrameError error = GraphicsFrameError::None;
+                GraphicsFrameError error = GraphicsFrameError::NoError;
                 auto frame = adapter.convertStereoParts(parts, stereo, shortBudget, 102U, nullptr, &error);
                 assert(!frame && error == GraphicsFrameError::Capacity);
                 assert(shortBudget.calls == 1U && shortBudget.allocator->used < shortBudget.requested);
@@ -2535,7 +2535,7 @@ static void verifyFixedBuffers(const PylonGraphicsFrameAdapter& adapter)
         Pylon::CPylonDataContainer emptyContainer;
         PylonScene3DProfile emptyProfile;
         TrackedContextSource emptySource(GraphicsFrameContext::local());
-        GraphicsFrameError emptyError = GraphicsFrameError::None;
+        GraphicsFrameError emptyError = GraphicsFrameError::NoError;
         std::optional<PylonRangeRejection> emptyRejection;
         emptyProfile.family = PylonScene3DProfile::DeviceFamily::Blaze;
         assert(!adapter.convertGraphicsFrame(emptyContainer, {}, emptyProfile, emptySource, 0U,
@@ -2543,7 +2543,7 @@ static void verifyFixedBuffers(const PylonGraphicsFrameAdapter& adapter)
         for (const auto family : {PylonScene3DProfile::DeviceFamily::StereoMini,
                                   PylonScene3DProfile::DeviceFamily::StereoAce}) {
             emptyProfile.family = family;
-            emptyError = GraphicsFrameError::None;
+            emptyError = GraphicsFrameError::NoError;
             emptyRejection.reset();
             assert(!adapter.convertGraphicsFrame(emptyContainer, {}, emptyProfile, emptySource, 0U,
                 &emptyRejection, &emptyError).has_value());

@@ -837,7 +837,7 @@ namespace {
         return std::nullopt;
     }
     if (!added) {
-        if (storageError && *storageError == GraphicsFrameError::None)
+        if (storageError && *storageError == GraphicsFrameError::NoError)
             *storageError = GraphicsFrameError::InvalidInput;
         return std::nullopt;
     }
