@@ -1197,6 +1197,184 @@ static CameraStereoPartView makeStereoPart(const void* data, const std::size_t b
     return value;
 }
 
+static void verifyReportedStereoDiagnostics(const PylonGraphicsFrameAdapter& adapter)
+{
+    const std::uint8_t confidence[] = {0, 64, 0xee, 128, 255, 0xff};
+    const std::uint8_t error[] = {0, 129, 255};
+    const std::uint8_t unknown[] = {42, 43};
+    const std::uint16_t disparity[] = {0, 16, 32, 64};
+    const std::uint8_t intensity[] = {0, 1, 2, 3};
+    auto confidencePart = makeStereoPart(confidence, sizeof(confidence), Pylon::PixelType_Confidence8, 2, 2, 3,
+        0U, Pylon::ComponentType_Confidence);
+    auto errorPart = makeStereoPart(error, sizeof(error), Pylon::PixelType_Error8, 3, 1, 3,
+        1U, Pylon::ComponentType_Error_STA);
+    auto unknownPart = makeStereoPart(unknown, sizeof(unknown), Pylon::PixelType_Undefined, 2, 1, 2,
+        4U, Pylon::ComponentType_Error_STA);
+    auto unreportedPart = makeStereoPart(unknown, sizeof(unknown), Pylon::PixelType_Error8, 2, 1, 2,
+        5U, Pylon::ComponentType_Undefined);
+    CameraStereoParts parts;
+    parts.intensity = makeStereoPart(intensity, sizeof(intensity), Pylon::PixelType_Mono8, 2, 2, 2,
+        2U, Pylon::ComponentType_Intensity);
+    parts.disparity = makeStereoPart(disparity, sizeof(disparity), Pylon::PixelType_Coord3D_C16, 2, 2, 4,
+        3U, Pylon::ComponentType_Disparity);
+    parts.originals = {confidencePart, errorPart, parts.intensity, parts.disparity, unknownPart, unreportedPart};
+    PylonScene3DProfile profile;
+    profile.family = PylonScene3DProfile::DeviceFamily::StereoAce;
+    GraphicsLocalFrameContextSource storage;
+    const auto checkDiagnostics = [&](const GraphicsFrame& frame) {
+        const auto& c = imageById(frame, "confidence");
+        assert(c.descriptor.capture.content == GraphicsContentKind::Confidence);
+        assert(c.payload.width == 2 && c.payload.height == 2);
+        assert(c.payload.channels[0].componentId == "source-part-0");
+        const auto reader = frame.read(c.payload.channels[0]);
+        assert(reader.channel().type == GraphicsSampleType::Unsigned && reader.channel().bits == 8U);
+        assert(storedValue(reader, 0, 0) == 0.0 && storedValue(reader, 1, 1) == 255.0);
+        const auto& e = imageById(frame, "disparity-error");
+        assert(e.descriptor.capture.content == GraphicsContentKind::DisparityError);
+        assert(e.descriptor.registration == GraphicsImageRegistration::Unregistered);
+        assert(e.payload.width == 3 && e.payload.height == 1);
+        assert(e.payload.channels[0].componentId == "source-part-1");
+        const auto er = frame.read(e.payload.channels[0]);
+        assert(er.channel().type == GraphicsSampleType::Unsigned && er.channel().bits == 8U);
+        assert(storedValue(er, 0, 0) == 0.0 && storedValue(er, 1, 0) == 129.0
+            && storedValue(er, 2, 0) == 255.0);
+        const auto& rawError = sourceById(frame, "source-part-1");
+        assert(rawError.descriptor.capture.content == GraphicsContentKind::DisparityError);
+        assert(rawError.payload.layout.format->code == static_cast<std::uint32_t>(Pylon::PixelType_Error8));
+        assert(rawError.payload.layout.format->vendorAuthority == "Basler.pylon.EPixelType");
+        assert(rawError.payload.partBytes[0].size() == sizeof(error));
+        assert(std::memcmp(rawError.payload.partBytes[0].data(), error, sizeof(error)) == 0);
+        const auto& rawConfidence = sourceById(frame, "source-part-0");
+        assert(rawConfidence.payload.partBytes[0].size() == sizeof(confidence));
+        assert(std::memcmp(rawConfidence.payload.partBytes[0].data(), confidence, sizeof(confidence)) == 0);
+    };
+    const auto raw = adapter.convertStereoParts(parts, profile, storage, 1200U);
+    assert(raw && raw->images().size() == 4U && !raw->hasRangeFrame() && raw->sourceComponents().size() == 6U);
+    checkDiagnostics(*raw);
+    assert(imageById(*raw, "image").descriptor.capture.content == GraphicsContentKind::Intensity);
+    assert(imageById(*raw, "range-raw").descriptor.capture.content == GraphicsContentKind::Disparity);
+    assert(sourceById(*raw, "source-part-4").descriptor.capture.content == GraphicsContentKind::DisparityError);
+    assert(!sourceById(*raw, "source-part-4").payload.layout.standardLayoutFormat);
+    assert(sourceById(*raw, "source-part-5").descriptor.capture.content == GraphicsContentKind::Unspecified);
+    assert(!sourceById(*raw, "source-part-5").payload.layout.standardLayoutFormat);
+
+    profile.geometry = PylonScene3DProfile::GeometryKind::DisparityReconstruction;
+    profile.coordinateScale = 0.5; profile.baseline = 0.1; profile.focalLength = 100.0;
+    const auto calibrated = adapter.convertStereoParts(parts, profile, storage, 1201U);
+    assert(calibrated && calibrated->hasRangeFrame() && calibrated->images().size() == 3U);
+    checkDiagnostics(*calibrated);
+
+    CameraStereoParts diagnosticsOnly;
+    diagnosticsOnly.originals = {confidencePart, errorPart};
+    const auto only = adapter.convertStereoParts(diagnosticsOnly, profile, storage, 1202U);
+    assert(only && only->images().size() == 2U && !only->hasRangeFrame());
+    checkDiagnostics(*only);
+
+    diagnosticsOnly.originals = {unknownPart};
+    const auto rawOnly = adapter.convertStereoParts(diagnosticsOnly, profile, storage, 1203U);
+    assert(rawOnly && rawOnly->images().empty() && rawOnly->sourceComponents().size() == 1U);
+    assert(sourceById(*rawOnly, "source-part-4").descriptor.capture.content == GraphicsContentKind::DisparityError);
+
+    // A partial diagnostic keeps the declared extent and only the received bytes.
+    auto shortConfidence = confidencePart;
+    shortConfidence.bytes = 4U;
+    diagnosticsOnly.originals = {shortConfidence};
+    const auto partial = adapter.convertStereoParts(diagnosticsOnly, profile, storage, 1206U);
+    assert(partial && partial->images().size() == 1U);
+    const auto& partialImage = imageById(*partial, "confidence");
+    const auto partialReader = partial->read(partialImage.payload.channels[0]);
+    assert(partialImage.payload.width == 2 && partialImage.payload.height == 2);
+    assert(storedValue(partialReader, 0, 0) == 0.0 && storedValue(partialReader, 0, 1) == 128.0);
+    assert(!partialReader.value(1, 1));
+    assert(sourceById(*partial, "source-part-0").payload.partBytes[0].size() == 4U);
+
+    FixedTestSource fixed(128U);
+    auto* const confidenceBase = fixed.data() + 16U;
+    auto* const errorBase = fixed.data() + 64U;
+    std::memcpy(confidenceBase, confidence, sizeof(confidence));
+    std::memcpy(errorBase, error, sizeof(error));
+    auto fixedConfidence = confidencePart; fixedConfidence.data = confidenceBase;
+    auto fixedError = errorPart; fixedError.data = errorBase;
+    diagnosticsOnly.originals = {fixedConfidence, fixedError};
+    GraphicsFrameBuilder builder(fixed);
+    assert(adapter.convertStereoPartsToBuilder(diagnosticsOnly, profile, builder));
+    const auto fixedFrame = publishValid(builder);
+    checkDiagnostics(fixedFrame);
+    assert(sourceById(fixedFrame, "source-part-0").payload.partBytes[0].data() == confidenceBase);
+    assert(sourceById(fixedFrame, "source-part-1").payload.partBytes[0].data() == errorBase);
+
+    // No semantic guessing from PixelType or caller's resource labels.
+    parts.intensity.componentType.reset();
+    parts.originals = {parts.intensity, parts.disparity, unreportedPart};
+    const auto absent = adapter.convertStereoParts(parts, profile, storage, 1204U);
+    assert(absent && absent->images().size() == 1U);
+    assert(imageById(*absent, "image").descriptor.capture.content == GraphicsContentKind::Unspecified);
+
+    auto mini = profile;
+    mini.family = PylonScene3DProfile::DeviceFamily::StereoMini;
+    parts.range = makeStereoPart(disparity, sizeof(disparity), Pylon::PixelType_Coord3D_C16, 2, 2, 4,
+        3U, Pylon::ComponentType_Range);
+    mini.coordinateScale = 0.0;
+    parts.originals = {parts.intensity, parts.range};
+    const auto rawRange = adapter.convertStereoParts(parts, mini, storage, 1205U);
+    assert(rawRange && imageById(*rawRange, "range-raw").descriptor.capture.content == GraphicsContentKind::Range);
+}
+
+static void verifyReportedBlazeRoles()
+{
+    const std::uint16_t intensity[] = {0U, 12U, 128U, 65535U};
+    const std::uint16_t confidence[] = {0U, 65535U};
+    const std::uint16_t range[] = {0U, 1U, 2U, 3U};
+    BlazeGraphicsFrameAdapter adapter;
+    GraphicsLocalFrameContextSource storage;
+    for (const auto confidenceType : {Pylon::PixelType_Confidence16, Pylon::PixelType_Mono16}) {
+        for (const auto rangeType : {Pylon::PixelType_Coord3D_C16, Pylon::PixelType_Mono16}) {
+            BlazeRangeSource source;
+            source.width = source.height = 2;
+            source.rangeAsImage = true;
+            source.rangePixelType = rangeType;
+            source.rawRange = {reinterpret_cast<const std::uint8_t*>(range), 4U, rangeType,
+                sizeof(range), 2, 2, 0U};
+            source.coordinates = reinterpret_cast<const std::uint8_t*>(range);
+            source.coordinateStride = 4U; source.coordinateReadableBytes = sizeof(range);
+            source.intensity = {reinterpret_cast<const std::uint8_t*>(intensity), 4U,
+                Pylon::PixelType_Mono16, sizeof(intensity), 2, 2, 1U};
+            source.confidence = {reinterpret_cast<const std::uint8_t*>(confidence), 4U,
+                confidenceType, sizeof(confidence), 2, 1, 2U};
+            source.hasIntensity = source.hasConfidence = true;
+            source.originalParts = {
+                makeStereoPart(range, sizeof(range), rangeType, 2, 2, 4, 0U, Pylon::ComponentType_Range),
+                makeStereoPart(intensity, sizeof(intensity), Pylon::PixelType_Mono16, 2, 2, 4, 1U, Pylon::ComponentType_Intensity),
+                makeStereoPart(confidence, sizeof(confidence), confidenceType, 2, 1, 4, 2U, Pylon::ComponentType_Confidence)
+            };
+            const auto check = [&](const GraphicsFrame& frame, const char* id, const char* part,
+                                   const GraphicsContentKind role, const double last, const int y) {
+                const auto& image = imageById(frame, id);
+                assert(image.descriptor.capture.content == role);
+                const auto& original = sourceById(frame, part);
+                assert(original.descriptor.capture.content == role);
+                assert(image.payload.channels[0].componentId == part);
+                const auto reader = frame.read(image.payload.channels[0]);
+                assert(reader.channel().type == GraphicsSampleType::Unsigned && reader.channel().bits == 16U);
+                assert(storedValue(reader, 0, 0) == 0.0 && storedValue(reader, 1, y) == last);
+            };
+            const auto frame = adapter.convertSource(source, storage);
+            assert(frame && !frame->hasRangeFrame() && frame->images().size() == 3U);
+            check(*frame, "range-raw", "source-part-0", GraphicsContentKind::Range, 3.0, 1);
+            check(*frame, "image", "source-part-1", GraphicsContentKind::Intensity, 65535.0, 1);
+            check(*frame, "confidence", "source-part-2", GraphicsContentKind::Confidence, 65535.0, 0);
+            source.originalParts[0].componentType = Pylon::ComponentType_Undefined;
+            source.originalParts[1].componentType.reset();
+            source.originalParts[2].componentType = Pylon::ComponentType_Undefined;
+            const auto unreported = adapter.convertSource(source, storage);
+            assert(unreported && unreported->images().size() == 3U);
+            check(*unreported, "range-raw", "source-part-0", GraphicsContentKind::Unspecified, 3.0, 1);
+            check(*unreported, "image", "source-part-1", GraphicsContentKind::Unspecified, 65535.0, 1);
+            check(*unreported, "confidence", "source-part-2", GraphicsContentKind::Unspecified, 65535.0, 0);
+        }
+    }
+}
+
 static void verifyStereoMultipart(const PylonGraphicsFrameAdapter& adapter)
 {
     const float xyz[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
@@ -1262,6 +1440,7 @@ static void verifyStereoMultipart(const PylonGraphicsFrameAdapter& adapter)
             hasBlazeCoordinateFacts(original.descriptor.capture, false);
         const auto& image = imageById(*frame, "image");
         assert(image.descriptor.displayName == "Image" && image.descriptor.groupId == "primary");
+        assert(image.descriptor.capture.content == GraphicsContentKind::Intensity);
         assert(image.descriptor.registration == GraphicsImageRegistration::Unregistered);
         assert(image.payload.width == 2 && image.payload.height == 2);
         assert(image.payload.channels[0].componentId == "source-part-1" && image.payload.channels[0].channel == 0U);
@@ -1611,8 +1790,17 @@ static void verifyStereoSelectionAdmission(const PylonGraphicsFrameAdapter& adap
             PylonFrameAnomalies anomalies;
             std::optional<PylonRangeRejection> first;
             const auto none = adapter.convertStereoParts(input, profile, noSamples, 1114U, &first, &error, nullptr, &anomalies);
-            assert(!none && noSamples.calls == 0U && noSamples.allocator->reserves == 0U);
-            assert(error == GraphicsFrameError::InvalidInput);
+            const bool diagnosticOnly = ace && reportedInventory;
+            if (diagnosticOnly) {
+                assert(none && noSamples.calls == 1U && noSamples.allocator->reserves == 1U);
+                assert(error == GraphicsFrameError::NoError && !none->hasRangeFrame() && none->images().size() == 1U);
+                const auto& image = imageById(*none, "confidence");
+                assert(image.descriptor.capture.content == GraphicsContentKind::Confidence);
+                assert(storedValue(none->read(image.payload.channels[0]), 1, 1) == 10.0);
+            } else {
+                assert(!none && noSamples.calls == 0U && noSamples.allocator->reserves == 0U);
+                assert(error == GraphicsFrameError::InvalidInput);
+            }
             assert(first && first->reason == PylonRangeRejection::Reason::MissingRange);
             assert(anomalies.count >= 1U);
             for (const auto* selected : {&rawImage, &monoImage}) {
@@ -1630,7 +1818,9 @@ static void verifyStereoSelectionAdmission(const PylonGraphicsFrameAdapter& adap
                 assert(original.payload.partBytes[0].size() == selected->bytes);
                 assert(std::memcmp(original.payload.partBytes[0].data(), selected->data, selected->bytes) == 0);
                 if (selected == &rawImage) {
-                    assert(!frame->hasImage());
+                    assert(frame->hasImage() == diagnosticOnly);
+                    if (diagnosticOnly)
+                        assert(imageById(*frame, "confidence").descriptor.capture.content == GraphicsContentKind::Confidence);
                     assert(original.payload.layout.format
                         && original.payload.layout.format->code == static_cast<std::uint32_t>(Pylon::PixelType_Mono1packed));
                 } else {
@@ -2571,6 +2761,8 @@ int main(int argc, char** argv)
     verifyScratchAndReserve(adapter);
     verify2DRejectionsAndStorage(adapter);
     verifyCancellationAndSteadyState(adapter);
+    verifyReportedStereoDiagnostics(adapter);
+    verifyReportedBlazeRoles();
     verifyStereoMultipart(adapter);
     verifyStereoSelectionAdmission(adapter);
     verifyBlazeMultipart();

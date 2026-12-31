@@ -338,6 +338,7 @@ bool buildBlazeToBuilder(
         if (!comp) return std::nullopt;
         auto image = builder.addImage(id, *comp, label, "primary");
         if (capture) CameraAdapterDetail::applyCapture(image.capture(), *capture);
+        image.capture().content = comp->capture().content;
         const auto imageWidth = scalar.width > 0 ? scalar.width : source.width;
         const auto imageHeight = scalar.height > 0 ? scalar.height : source.height;
         if (hasRange && imageWidth == source.width && imageHeight == source.height) {

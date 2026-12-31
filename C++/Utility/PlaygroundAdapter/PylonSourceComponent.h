@@ -36,6 +36,23 @@ struct CameraStereoPartView
     bool GetStride(std::size_t& out) const noexcept { out = stride; return hasStride; }
 };
 namespace CameraAdapterDetail {
+/** Semantic identity comes from the reported pylon component, not its format or name. */
+[[nodiscard]] inline GraphicsContentKind pylonContentKind(
+    const std::optional<std::uint64_t> componentType) noexcept
+{
+    if (componentType) {
+        switch (*componentType) {
+        case Pylon::ComponentType_Intensity: return GraphicsContentKind::Intensity;
+        case Pylon::ComponentType_Range: return GraphicsContentKind::Range;
+        case Pylon::ComponentType_Confidence: return GraphicsContentKind::Confidence;
+        case Pylon::ComponentType_Disparity: return GraphicsContentKind::Disparity;
+        case Pylon::ComponentType_Error_STA: return GraphicsContentKind::DisparityError;
+        default: break;
+        }
+    }
+    return GraphicsContentKind::Unspecified;
+}
+
 // pylon exposes EPixelType, not the camera's own PixelFormat enum/namespace.
 // Preserve the reported SDK code and attach only documented standard equivalences.
 // See pylon PixelType.h and Basler Image Handling Support / EPixelType.
@@ -175,6 +192,14 @@ inline void describePylonSourceLayout(GraphicsSampleComponentLayout& layout,
     layout.source = {};
     layout.extent.reset();
     layout.standardLayoutFormat = standardPylonLayout(source.pixelType);
+    // pylon PixelType.h explicitly declares Error8 as vendor monochrome
+    // 8-bit storage. The Stereo ace error map is not a PFNC format identity;
+    // Mono8 describes the equivalent unsigned byte layout only. Require
+    // BOTH actual reports; Error_STA alone does not establish the layout.
+    if (source.componentType == Pylon::ComponentType_Error_STA
+        && source.pixelType == Pylon::PixelType_Error8)
+        layout.standardLayoutFormat = standardPylonLayout(Pylon::PixelType_Mono8);
+
     layout.source.componentType = source.componentType;
     layout.source.sourceId = source.sourceId;
     if (source.width && source.height)
@@ -325,15 +350,7 @@ inline GraphicsFrameBuilder::SourceComponent retainPylonSource(
     // EComponentType is the reported meaning of a pylon component (not
     // its pixel encoding). Preserve known camera roles on the original,
     // leaving absent, undefined and other reported types unclassified.
-    if (layout.source.componentType) {
-        switch (*layout.source.componentType) {
-        case Pylon::ComponentType_Intensity: original.capture().content = GraphicsContentKind::Intensity; break;
-        case Pylon::ComponentType_Range: original.capture().content = GraphicsContentKind::Range; break;
-        case Pylon::ComponentType_Confidence: original.capture().content = GraphicsContentKind::Confidence; break;
-        case Pylon::ComponentType_Disparity: original.capture().content = GraphicsContentKind::Disparity; break;
-        default: break;
-        }
-    }
+    original.capture().content = pylonContentKind(layout.source.componentType);
     if (orientation)
         original.capture().attributes.setInteger("Basler.pylon.ImageOrientation", static_cast<int>(*orientation));
     if (geometry == PylonOriginalGeometry::BlazeCartesianMillimeter) {
