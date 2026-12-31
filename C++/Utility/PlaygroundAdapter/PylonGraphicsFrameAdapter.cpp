@@ -499,6 +499,7 @@ struct Source2D
     }
     auto image = builder.addImage("image", source.component, "Image");
     CameraAdapterDetail::applyCapture(image.capture(), capture);
+    image.capture().content = source.component.capture().content;
     return !isCancelled(cancelled);
 }
 
@@ -585,7 +586,13 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     report.first = rangeRejection; report.list = anomalies; report.sequence = frameSequence;
     if (isCancelled(cancelled)) return false;
     const auto& selectedRangePart = ace ? parts.disparity : parts.range;
-    if (!readablePart(parts.intensity) && !readablePart(selectedRangePart)) {
+    const auto isDiagnostic = [](const CameraStereoPartView& part) {
+        const auto role = CameraAdapterDetail::pylonContentKind(part.componentType);
+        return role == GraphicsContentKind::Confidence || role == GraphicsContentKind::DisparityError;
+    };
+    const bool hasDiagnostic = ace && std::any_of(parts.originals.begin(), parts.originals.end(),
+        [&](const auto& part) { return readablePart(part) && isDiagnostic(part); });
+    if (!readablePart(parts.intensity) && !readablePart(selectedRangePart) && !hasDiagnostic) {
         if (!selectedRangePart.IsValid()) report.add(selectedRangePart, StereoReport::Reason::MissingRange);
         else report.add(selectedRangePart, StereoReport::Reason::MissingData);
         report.add(parts.intensity, StereoReport::Reason::MissingData);
@@ -594,6 +601,9 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     applyFrameId(builder, capture);
     bool retained = false;
     std::optional<GraphicsFrameBuilder::SourceComponent> intensityComp, rangeComp, disparityComp;
+    // Extra Stereo ace maps are independent raster resources. Keep their
+    // original component handles, without additional payload copies.
+    std::vector<GraphicsFrameBuilder::SourceComponent> diagnostics;
     const auto isPart = [](const CameraStereoPartView& selected, const CameraStereoPartView& original) {
         return selected.IsValid() && selected.index == original.index;
     };
@@ -604,6 +614,36 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
         if (isPart(parts.intensity, original)) intensityComp = component;
         if (isPart(parts.range, original)) rangeComp = component;
         if (isPart(parts.disparity, original)) disparityComp = component;
+        if (ace && isDiagnostic(original)) {
+            const auto role = component->capture().content;
+            const auto type = original.pixelType;
+            const bool known = role == GraphicsContentKind::Confidence
+                ? (type == Pylon::PixelType_Confidence8 || type == Pylon::PixelType_Mono8
+                    || type == Pylon::PixelType_Confidence16 || type == Pylon::PixelType_Mono16)
+                : type == Pylon::PixelType_Error8;
+            if (!known) {
+                report.add(original, StereoReport::Reason::UnsupportedFormat);
+                continue;
+            }
+            if (degenerateExtent(original.width, original.height)) {
+                report.add(original, StereoReport::Reason::InvalidDimensions);
+                continue;
+            }
+            // Do not construct an image when no trustworthy samples can be
+            // located. The original remains readable as an opaque byte span.
+            bool located = false;
+            _sourceLayout.with(original, [&](const auto& layout) {
+                const auto channels = graphicsChannelLayout(layout);
+                located = !channels.problem && channels.channels.size() == 1U
+                    && channels.channels.front().position.has_value();
+            });
+            if (!located) {
+                report.add(original, StereoReport::Reason::UnsupportedFormat);
+                continue;
+            }
+            diagnoseStereoLayout(report, original);
+            diagnostics.push_back(*component);
+        }
     }
     const auto retainSelected = [&](std::optional<GraphicsFrameBuilder::SourceComponent>& component,
                                     const CameraStereoPartView& part, const std::string_view role) {
@@ -613,8 +653,15 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     retainSelected(intensityComp, parts.intensity, "intensity");
     retainSelected(rangeComp, parts.range, "range");
     retainSelected(disparityComp, parts.disparity, "disparity");
-    const auto choice = planStereoRange(selectedRangePart, profile, ace, report);
-    const bool intensityImage = planStereoIntensityImage(parts.intensity, report);
+    // A reported readable diagnostic is a valid Stereo ace acquisition on
+    // its own. Optional primary components that were not reported are not
+    // missing samples in that acquisition. Keep diagnostics for any primary
+    // component that was actually reported but is malformed, and preserve
+    // the existing missing-primary policy when no diagnostics were delivered.
+    const auto choice = hasDiagnostic && !selectedRangePart.IsValid()
+        ? StereoRangeChoice{} : planStereoRange(selectedRangePart, profile, ace, report);
+    const bool intensityImage = !(hasDiagnostic && !parts.intensity.IsValid())
+        && planStereoIntensityImage(parts.intensity, report);
     const auto& selectedRangeComp = ace ? disparityComp : rangeComp;
     const auto rangeSourceId = pylonPartId(selectedRangePart, ace ? "disparity" : "range");
     const auto& intensityPart = parts.intensity;
@@ -630,17 +677,33 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
         imageHandle = builder.addImage("image", *intensityComp, "Image", "primary");
         imageHandle->descriptor().registration = GraphicsImageRegistration::Unregistered;
         CameraAdapterDetail::applyCapture(imageHandle->capture(), capture);
+        imageHandle->capture().content = intensityComp->capture().content;
     }
     std::optional<GraphicsFrameBuilder::Range> rangeHandle;
     if (choice.kind == StereoRangeKind::None) {
         if (choice.rawImage && selectedRangeComp) {
             rawHandle = builder.addImage("range-raw", *selectedRangeComp, "Range", "primary");
             CameraAdapterDetail::applyCapture(rawHandle->capture(), capture);
+            rawHandle->capture().content = selectedRangeComp->capture().content;
         }
     } else if (selectedRangeComp) {
         rangeHandle = builder.addRange("range", static_cast<int>(selectedRangePart.width),
             static_cast<int>(selectedRangePart.height), "Range", "primary");
         CameraAdapterDetail::applyCapture(rangeHandle->capture(), capture);
+    }
+    std::size_t confidenceCount = 0U, errorCount = 0U;
+    for (const auto& component : diagnostics) {
+        const auto role = component.capture().content;
+        const bool confidence = role == GraphicsContentKind::Confidence;
+        std::size_t& count = confidence ? confidenceCount : errorCount;
+        std::string id = confidence ? "confidence" : "disparity-error";
+        if (++count > 1U) id += "-" + std::to_string(count);
+        auto image = builder.addImage(id, component, confidence ? "Confidence" : "Disparity Error", "primary");
+        CameraAdapterDetail::applyCapture(image.capture(), capture);
+        image.capture().content = role;
+        image.descriptor().registration = GraphicsImageRegistration::Unregistered;
+        // Equal raster dimensions alone establish neither physical
+        // registration nor an applicable metric error conversion.
     }
     if (isCancelled(cancelled)) return false;
     if (choice.kind == StereoRangeKind::None) {
