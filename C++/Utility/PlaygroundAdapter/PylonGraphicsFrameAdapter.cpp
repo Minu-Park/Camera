@@ -653,8 +653,15 @@ bool PylonGraphicsFrameAdapter::convertStereoPartsToBuilder(
     retainSelected(intensityComp, parts.intensity, "intensity");
     retainSelected(rangeComp, parts.range, "range");
     retainSelected(disparityComp, parts.disparity, "disparity");
-    const auto choice = planStereoRange(selectedRangePart, profile, ace, report);
-    const bool intensityImage = planStereoIntensityImage(parts.intensity, report);
+    // A reported readable diagnostic is a valid Stereo ace acquisition on
+    // its own. Optional primary components that were not reported are not
+    // missing samples in that acquisition. Keep diagnostics for any primary
+    // component that was actually reported but is malformed, and preserve
+    // the existing missing-primary policy when no diagnostics were delivered.
+    const auto choice = hasDiagnostic && !selectedRangePart.IsValid()
+        ? StereoRangeChoice{} : planStereoRange(selectedRangePart, profile, ace, report);
+    const bool intensityImage = !(hasDiagnostic && !parts.intensity.IsValid())
+        && planStereoIntensityImage(parts.intensity, report);
     const auto& selectedRangeComp = ace ? disparityComp : rangeComp;
     const auto rangeSourceId = pylonPartId(selectedRangePart, ace ? "disparity" : "range");
     const auto& intensityPart = parts.intensity;

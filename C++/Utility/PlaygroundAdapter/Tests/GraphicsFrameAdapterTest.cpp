@@ -1266,13 +1266,42 @@ static void verifyReportedStereoDiagnostics(const PylonGraphicsFrameAdapter& ada
 
     CameraStereoParts diagnosticsOnly;
     diagnosticsOnly.originals = {confidencePart, errorPart};
-    const auto only = adapter.convertStereoParts(diagnosticsOnly, profile, storage, 1202U);
+    std::optional<PylonRangeRejection> first;
+    PylonFrameAnomalies anomalies;
+    const auto only = adapter.convertStereoParts(diagnosticsOnly, profile, storage, 1202U,
+        &first, nullptr, nullptr, &anomalies);
     assert(only && only->images().size() == 2U && !only->hasRangeFrame());
+    assert(!first && anomalies.count == 0U);
     checkDiagnostics(*only);
 
+    // A present-but-damaged primary part still merits a diagnostic. An
+    // unreported independent primary part remains absent, not malformed.
+    auto malformed = diagnosticsOnly;
+    malformed.intensity = parts.intensity;
+    malformed.intensity.bytes = 0U;
+    anomalies = {}; first.reset();
+    const auto damaged = adapter.convertStereoParts(malformed, profile, storage, 1208U,
+        &first, nullptr, nullptr, &anomalies);
+    assert(damaged && damaged->images().size() == 2U && !damaged->hasRangeFrame());
+    assert(first && first->reason == PylonRangeRejection::Reason::MissingData
+        && first->affectedPart == malformed.intensity.index && anomalies.count == 1U);
+    malformed = diagnosticsOnly;
+    malformed.disparity = parts.disparity;
+    malformed.disparity.width = 0U;
+    anomalies = {}; first.reset();
+    const auto damagedRange = adapter.convertStereoParts(malformed, profile, storage, 1209U,
+        &first, nullptr, nullptr, &anomalies);
+    assert(damagedRange && damagedRange->images().size() == 2U && !damagedRange->hasRangeFrame());
+    assert(first && first->reason == PylonRangeRejection::Reason::InvalidDimensions
+        && first->affectedPart == malformed.disparity.index && anomalies.count == 1U);
+
     diagnosticsOnly.originals = {unknownPart};
-    const auto rawOnly = adapter.convertStereoParts(diagnosticsOnly, profile, storage, 1203U);
+    anomalies = {}; first.reset();
+    const auto rawOnly = adapter.convertStereoParts(diagnosticsOnly, profile, storage, 1203U,
+        &first, nullptr, nullptr, &anomalies);
     assert(rawOnly && rawOnly->images().empty() && rawOnly->sourceComponents().size() == 1U);
+    assert(first && first->reason == PylonRangeRejection::Reason::UnsupportedFormat
+        && first->affectedPart == unknownPart.index && anomalies.count == 1U);
     assert(sourceById(*rawOnly, "source-part-4").descriptor.capture.content == GraphicsContentKind::DisparityError);
 
     // A partial diagnostic keeps the declared extent and only the received bytes.
@@ -1297,7 +1326,10 @@ static void verifyReportedStereoDiagnostics(const PylonGraphicsFrameAdapter& ada
     auto fixedError = errorPart; fixedError.data = errorBase;
     diagnosticsOnly.originals = {fixedConfidence, fixedError};
     GraphicsFrameBuilder builder(fixed);
-    assert(adapter.convertStereoPartsToBuilder(diagnosticsOnly, profile, builder));
+    anomalies = {}; first.reset();
+    assert(adapter.convertStereoPartsToBuilder(diagnosticsOnly, profile, builder, {}, 1210U,
+        &first, nullptr, &anomalies));
+    assert(!first && anomalies.count == 0U);
     const auto fixedFrame = publishValid(builder);
     checkDiagnostics(fixedFrame);
     assert(sourceById(fixedFrame, "source-part-0").payload.partBytes[0].data() == confidenceBase);
@@ -1797,12 +1829,13 @@ static void verifyStereoSelectionAdmission(const PylonGraphicsFrameAdapter& adap
                 const auto& image = imageById(*none, "confidence");
                 assert(image.descriptor.capture.content == GraphicsContentKind::Confidence);
                 assert(storedValue(none->read(image.payload.channels[0]), 1, 1) == 10.0);
+                assert(!first && anomalies.count == 0U);
             } else {
                 assert(!none && noSamples.calls == 0U && noSamples.allocator->reserves == 0U);
                 assert(error == GraphicsFrameError::InvalidInput);
+                assert(first && first->reason == PylonRangeRejection::Reason::MissingRange);
+                assert(anomalies.count >= 1U);
             }
-            assert(first && first->reason == PylonRangeRejection::Reason::MissingRange);
-            assert(anomalies.count >= 1U);
             for (const auto* selected : {&rawImage, &monoImage}) {
                 auto partial = input;
                 partial.intensity = *selected;
