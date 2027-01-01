@@ -11,6 +11,7 @@
 
 #include <pylon/PylonIncludes.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -56,6 +57,7 @@ struct BlazeRangeSource
     std::size_t coordinateReadableBytes = 0;
     // Exact original SDK component views, before frame assembly.
     std::vector<CameraStereoPartView> originalParts;
+    std::optional<std::array<double, 3>> invalidTuple;
 };
 
 class BlazeGraphicsFrameAdapter final
@@ -86,7 +88,8 @@ public:
         const CameraCaptureFacts* capture = nullptr,
         std::uint64_t frameSequence = 0U,
         std::optional<PylonRangeRejection>* rejection = nullptr,
-        PylonFrameAnomalies* anomalies = nullptr) const;
+        PylonFrameAnomalies* anomalies = nullptr,
+        const std::optional<std::array<double, 3>>& invalidTuple = std::nullopt) const;
 private:
     CameraAdapterDetail::PylonSourceLayoutScratch _sourceLayout;
 };

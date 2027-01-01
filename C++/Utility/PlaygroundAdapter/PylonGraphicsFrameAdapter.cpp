@@ -870,7 +870,7 @@ bool PylonGraphicsFrameAdapter::convertGraphicsFrameToBuilder(
     case PylonScene3DProfile::DeviceFamily::Blaze:
         applyFrameId(builder, capture);
         added = _blazeAdapter.convertGraphicsFrameToBuilder(
-            container, builder, &capture, frameSequence, rangeRejection, anomalies);
+            container, builder, &capture, frameSequence, rangeRejection, anomalies, profile.blazeInvalidTuple);
         break;
     case PylonScene3DProfile::DeviceFamily::StereoMini:
     case PylonScene3DProfile::DeviceFamily::StereoAce:

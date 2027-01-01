@@ -9,6 +9,8 @@
  */
 
 #include <cmath>
+#include <array>
+#include <optional>
 
 struct PylonScene3DProfile
 {
@@ -35,6 +37,8 @@ struct PylonScene3DProfile
     double focalLength = 0.0;
     double principalPointU = 0.0;
     double principalPointV = 0.0;
+    // A complete, enabled, capture-reported XYZ invalid tuple; absent if unknown.
+    std::optional<std::array<double, 3>> blazeInvalidTuple;
 
     [[nodiscard]] bool hasDisparityCalibration() const noexcept
     {
