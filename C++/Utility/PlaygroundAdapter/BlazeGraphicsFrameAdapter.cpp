@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -365,6 +366,61 @@ bool buildBlazeToBuilder(
     frame.x.samples = rangeComp->channel(0U);
     frame.y.samples = rangeComp->channel(1U);
     frame.z.samples = rangeComp->channel(2U);
+    if (source.invalidTuple) {
+        const auto addMarkerFacts = [&](GraphicsCaptureInfo& info) {
+            info.attributes.setBoolean("Scan3dInvalidDataFlag", true);
+            const std::array<const char*, 3> names{"Scan3dInvalidDataValue[CoordinateA]",
+                "Scan3dInvalidDataValue[CoordinateB]", "Scan3dInvalidDataValue[CoordinateC]"};
+            for (std::size_t i = 0; i < names.size(); ++i) {
+                const double value = (*source.invalidTuple)[i];
+                if (std::isfinite(value)) info.attributes.setReal(names[i], value, "mm");
+                else if (std::isnan(value)) info.attributes.setText(names[i], "NaN");
+                else info.attributes.setText(names[i], value > 0.0 ? "+Inf" : "-Inf");
+            }
+        };
+        addMarkerFacts(rangeComp->capture());
+        addMarkerFacts(rangeHandle->capture());
+    }
+    // A reported finite sentinel is meaningful for the complete point, not
+    // for an individual coordinate (a real center pixel can have X=Y=0).
+    if (source.invalidTuple && std::any_of(source.invalidTuple->begin(), source.invalidTuple->end(),
+            [](double value) { return std::isfinite(value); })) {
+        const auto match = [&](std::size_t x, std::size_t y) {
+            if (source.coordinateStride < sizeof(Coord3DPoint)
+                || x >= source.coordinateStride / sizeof(Coord3DPoint)
+                || y > (std::numeric_limits<std::size_t>::max)() / source.coordinateStride) return false;
+            const auto row = y * source.coordinateStride;
+            const auto offset = x * sizeof(Coord3DPoint);
+            if (row > source.coordinateReadableBytes || offset > source.coordinateReadableBytes - row
+                || sizeof(Coord3DPoint) > source.coordinateReadableBytes - row - offset) return false;
+            for (std::size_t i = 0; i < 3U; ++i) {
+                const auto* data = source.coordinates + row + offset + i * sizeof(float);
+                const std::uint32_t bits = static_cast<std::uint32_t>(data[0])
+                    | static_cast<std::uint32_t>(data[1]) << 8U
+                    | static_cast<std::uint32_t>(data[2]) << 16U
+                    | static_cast<std::uint32_t>(data[3]) << 24U;
+                float value;
+                std::memcpy(&value, &bits, sizeof(value));
+                const float marker = static_cast<float>((*source.invalidTuple)[i]);
+                if (std::isnan(marker) ? !std::isnan(value) : value != marker) return false;
+            }
+            return true;
+        };
+        bool found = false;
+        for (int y = 0; y < source.height && !found; ++y)
+            for (int x = 0; x < source.width && !found; ++x) found = match(x, y);
+        if (found) {
+            auto validity = rangeHandle->addValidity(frame.z);
+            frame.x.validity = frame.y.validity = frame.z.validity;
+            for (int y = 0; y < source.height; ++y) {
+                auto* row = validity.row(y);
+                if (!row) return false;
+                for (int x = 0; x < source.width; ++x) row[x] = match(x, y) ? 0U : 1U;
+            }
+            rangeHandle->descriptor().derivedFromSources.push_back({CameraAdapterDetail::pylonPartId(rangeOriginal, "range"), 0U});
+        }
+    }
+
     describeRangeField(frame.rangeField, "basler.blaze.z-coordinate", "Z coordinate", "mm",
                        MeasurementValueDomain::Calibrated, 32U);
     describeRangeField(frame.intensityField, "basler.blaze.intensity", "Intensity", "",
@@ -426,7 +482,8 @@ bool BlazeGraphicsFrameAdapter::convertGraphicsFrameToBuilder(
     const CameraCaptureFacts* capture,
     std::uint64_t frameSequence,
     std::optional<PylonRangeRejection>* rejection,
-    PylonFrameAnomalies* anomalies) const
+    PylonFrameAnomalies* anomalies,
+    const std::optional<std::array<double, 3>>& invalidTuple) const
 {
     struct Parts {
         Pylon::CPylonDataComponent range, intensity, confidence;
@@ -482,6 +539,7 @@ bool BlazeGraphicsFrameAdapter::convertGraphicsFrameToBuilder(
         return retained;
     }
     source.width = static_cast<int>(width); source.height = static_cast<int>(height);
+    source.invalidTuple = invalidTuple;
     if (hasData(range)) {
         source.coordinates = static_cast<const std::uint8_t*>(range.GetData());
         source.coordinateReadableBytes = range.GetDataSize();

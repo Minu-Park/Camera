@@ -53,6 +53,7 @@ public:
     static constexpr std::int64_t offset = 48;
 
     std::vector<std::int64_t> refused;
+    std::optional<std::array<double, 3>> axisMarkers;
 
     GenApi::EAccessMode GetAccessMode() const override { return GenApi::RW; }
 
@@ -62,7 +63,8 @@ public:
             throw RUNTIME_EXCEPTION("The camera refused to tell the value.");
         assert(length == 8);
         const std::int64_t ticks = 125000000;
-        const double value = address == scale ? 0.0625 : address == baseline ? 0.08
+        const double value = axisMarkers && address >= offset && address <= offset + 16
+            ? (*axisMarkers)[static_cast<std::size_t>((address - offset) / 8)] : address == scale ? 0.0625 : address == baseline ? 0.08
             : address == focalLength ? 1200.0 : address == principalPointV ? 480.0 : 0.0;
         if (address == frequency) std::memcpy(buffer, &ticks, sizeof(ticks));
         else std::memcpy(buffer, &value, sizeof(value));
@@ -1975,6 +1977,98 @@ static void verifyStereoSelectionAdmission(const PylonGraphicsFrameAdapter& adap
 // ---------------------------------------------------------------------------
 // Blaze tests
 
+static void verifyBlazeFiniteMarker()
+{
+    const float points[] = {0.F,0.F,0.F, 0.F,0.F,1500.F};
+    const auto makeSource = [&](const float* data) {
+        BlazeRangeSource source;
+        source.coordinates = reinterpret_cast<const std::uint8_t*>(data);
+        source.coordinateStride = sizeof(points); source.coordinateReadableBytes = sizeof(points);
+        source.width = 2; source.height = 1;
+        return source;
+    };
+    GraphicsLocalFrameContextSource storage;
+    auto source = makeSource(points);
+    source.invalidTuple = std::array<double, 3>{0.,0.,0.};
+    const auto result = BlazeGraphicsFrameAdapter{}.convertSource(source, storage);
+    assert(result && result->hasRangeFrame());
+    const auto& range = firstRange(*result);
+    assert(physicalValue(*result, range.payload.z, 1, 0) == 1500.0);
+    assert(physicalValue(*result, range.payload.x, 1, 0) == 0.0);
+    assert(!hasPhysical(*result, range.payload.z, 0, 0));
+    assert(!hasPhysical(*result, range.payload.x, 0, 0));
+    assert(!hasPhysical(*result, range.payload.y, 0, 0));
+    const auto& original = sourceById(*result, "source-part-0");
+    assert(original.payload.partBytes[0].size() == sizeof(points));
+    assert(std::memcmp(original.payload.partBytes[0].data(), points, sizeof(points)) == 0);
+    assert(storedValue(result->read(range.payload.z.samples), 0, 0) == 0.0);
+    const auto* marker = original.descriptor.capture.attributes.find("Scan3dInvalidDataValue[CoordinateC]");
+    assert(marker && marker->type == GraphicsAttributeType::Real && marker->real == 0.0);
+    assert(range.descriptor.capture.attributes.find("Scan3dInvalidDataFlag"));
+    FixedTestSource fixed(1024U);
+    auto* fixedData = fixed.data() + 64U;
+    std::memcpy(fixedData, points, sizeof(points));
+    auto fixedSource = makeSource(reinterpret_cast<const float*>(fixedData));
+    fixedSource.invalidTuple = source.invalidTuple;
+    GraphicsFrameBuilder fixedBuilder(fixed);
+    assert(BlazeGraphicsFrameAdapter{}.convertSourceToBuilder(fixedSource, fixedBuilder));
+    const auto fixedFrame = publishValid(fixedBuilder);
+    assert(sourceById(fixedFrame, "source-part-0").payload.partBytes[0].data() == fixedData);
+    assert(!hasPhysical(fixedFrame, firstRange(fixedFrame).payload.z, 0, 0));
+    assert(physicalValue(fixedFrame, firstRange(fixedFrame).payload.z, 1, 0) == 1500.0);
+    // No reported marker: do not assume zero is missing.
+    source.invalidTuple.reset();
+    const auto unreported = BlazeGraphicsFrameAdapter{}.convertSource(source, storage);
+    assert(unreported && physicalValue(*unreported, firstRange(*unreported).payload.z, 0, 0) == 0.0);
+    // Independent finite per-axis marker values and one non-matching valid coordinate.
+    const float custom[] = {-10.F,-20.F,-30.F, -10.F,-20.F,100.F};
+    source = makeSource(custom);
+    source.invalidTuple = std::array<double, 3>{-10.,-20.,-30.};
+    const auto customFrame = BlazeGraphicsFrameAdapter{}.convertSource(source, storage);
+    assert(customFrame && !hasPhysical(*customFrame, firstRange(*customFrame).payload.z, 0, 0));
+    assert(physicalValue(*customFrame, firstRange(*customFrame).payload.x, 1, 0) == -10.0);
+    // All-NaN marker is already covered by the standard field reader.
+    const auto nan = std::numeric_limits<float>::quiet_NaN();
+    const float nonfinite[] = {nan,nan,nan, 0.F,0.F,1500.F};
+    source = makeSource(nonfinite); source.invalidTuple = std::array<double, 3>{nan,nan,nan};
+    const auto nanFrame = BlazeGraphicsFrameAdapter{}.convertSource(source, storage);
+    assert(nanFrame && !hasPhysical(*nanFrame, firstRange(*nanFrame).payload.z, 0, 0));
+    assert(!firstRange(*nanFrame).payload.z.validity);
+}
+
+static void verifyBlazeMarkerReadback()
+{
+    RegisterPort port;
+    port.axisMarkers = std::array<double, 3>{-10.,-20.,-30.};
+    // The normal GenApi public read path uses mutable selectors and a Boolean
+    // flag; use literal nodes for the fixture, with a real register marker.
+    std::string xml = captureSettingsXml;
+    const auto at = xml.find("<Port Name=\"Device\"/>");
+    assert(at != std::string::npos);
+    xml.insert(at, R"(<Enumeration Name="ComponentSelector"><EnumEntry Name="Intensity"><Value>0</Value></EnumEntry><EnumEntry Name="Range"><Value>1</Value></EnumEntry><pValue>ComponentValue</pValue></Enumeration>
+<Integer Name="ComponentValue"><Value>0</Value><Min>0</Min><Max>1</Max></Integer>
+<Enumeration Name="Scan3dCoordinateSelector"><EnumEntry Name="CoordinateA"><Value>0</Value></EnumEntry><EnumEntry Name="CoordinateB"><Value>1</Value></EnumEntry><EnumEntry Name="CoordinateC"><Value>2</Value></EnumEntry><pValue>AxisValue</pValue></Enumeration>
+<Integer Name="AxisValue"><Value>1</Value><Min>0</Min><Max>2</Max></Integer>
+<Boolean Name="Scan3dInvalidDataFlag"><pValue>FlagValue</pValue><OnValue>1</OnValue><OffValue>0</OffValue></Boolean>
+<Integer Name="FlagValue"><Value>1</Value><Min>0</Min><Max>1</Max></Integer>
+<FloatReg Name="Scan3dInvalidDataValue"><Address>48</Address><pIndex Offset="8">AxisValue</pIndex><Length>8</Length><AccessMode>RO</AccessMode><pPort>Device</pPort><Cachable>NoCache</Cachable><Endianess>LittleEndian</Endianess></FloatReg>)");
+    GenApi::CNodeMapRef nodes("Device");
+    nodes._LoadXMLFromString(xml.c_str());
+    assert(nodes._Connect(&port, "Device"));
+    PylonScene3DProfile profile;
+    profile.family = PylonScene3DProfile::DeviceFamily::Blaze;
+    profile.geometry = PylonScene3DProfile::GeometryKind::DirectXyzRange;
+    const auto read = CameraCaptureSettings::read(*nodes._Ptr, "BaslerGigE", profile);
+    assert(read.profile.blazeInvalidTuple == *port.axisMarkers);
+    assert(Pylon::CEnumParameter(*nodes._Ptr, "ComponentSelector").GetValue() == "Intensity");
+    assert(Pylon::CEnumParameter(*nodes._Ptr, "Scan3dCoordinateSelector").GetValue() == "CoordinateB");
+    Pylon::CBooleanParameter(*nodes._Ptr, "Scan3dInvalidDataFlag").SetValue(false);
+    assert(!CameraCaptureSettings::read(*nodes._Ptr, "BaslerGigE", read.profile).profile.blazeInvalidTuple);
+    Pylon::CBooleanParameter(*nodes._Ptr, "Scan3dInvalidDataFlag").SetValue(true);
+    port.refused = {RegisterPort::offset + 8};
+    assert(!CameraCaptureSettings::read(*nodes._Ptr, "BaslerGigE", read.profile).profile.blazeInvalidTuple);
+}
+
 static void verifyBlazeMultipart()
 {
     const float coordinates[] = {
@@ -2880,6 +2974,8 @@ int main(int argc, char** argv)
     verifyReportedBlazeRoles();
     verifyStereoMultipart(adapter);
     verifyStereoSelectionAdmission(adapter);
+    verifyBlazeFiniteMarker();
+    verifyBlazeMarkerReadback();
     verifyBlazeMultipart();
     verifyCaptureFacts(adapter);
     verifyWarmAllocations(adapter);

@@ -411,6 +411,30 @@ CameraCaptureSettings CameraCaptureSettings::read(
 
     const bool ace = profile.family == PylonScene3DProfile::DeviceFamily::StereoAce;
     settings.profile = profile;
+    if(profile.family == PylonScene3DProfile::DeviceFamily::Blaze){
+        settings.profile.blazeInvalidTuple.reset();
+        tryCameraAccess("Reading", "the blaze invalid coordinate marker", [&]{
+            // Do not change selectors whose previous selection cannot be read and restored.
+            if(!Pylon::CEnumParameter(nodeMap, "ComponentSelector").IsReadable()
+                || !Pylon::CEnumParameter(nodeMap, "Scan3dCoordinateSelector").IsReadable()) return;
+            ScopedEnumValueRestore componentRestore(nodeMap, "ComponentSelector");
+            ScopedEnumValueRestore coordinateRestore(nodeMap, "Scan3dCoordinateSelector");
+            if(!trySelectEnumValue(nodeMap, "ComponentSelector", "Range")) return;
+            std::array<double, 3> marker{};
+            const std::array<const char*, 3> axes{"CoordinateA", "CoordinateB", "CoordinateC"};
+            for(std::size_t i = 0; i < axes.size(); ++i){
+                // Selector failure must not read a different axis's value.
+                if(!trySelectEnumValue(nodeMap, "Scan3dCoordinateSelector", axes[i])) return;
+                Pylon::CBooleanParameter enabled(nodeMap, "Scan3dInvalidDataFlag");
+                if(!enabled.IsReadable() || !enabled.GetValue()) return;
+                const auto value = readFloatParameter(nodeMap, "Scan3dInvalidDataValue");
+                if(!value) return;
+                marker[i] = *value;
+            }
+            settings.profile.blazeInvalidTuple = marker;
+        });
+        return settings;
+    }
     if(!ace && profile.family != PylonScene3DProfile::DeviceFamily::StereoMini) return settings;
 
     // Unknown until everything is read.
