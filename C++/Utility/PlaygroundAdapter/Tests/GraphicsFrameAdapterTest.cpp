@@ -786,6 +786,80 @@ static void verifyPlanarRgbDelivery(const PylonGraphicsFrameAdapter& adapter)
     }
 }
 
+static void verifyPartialPlanarRgbDelivery(const PylonGraphicsFrameAdapter& adapter)
+{
+    for (const auto type : {Pylon::PixelType_RGB8planar, Pylon::PixelType_RGB12planar,
+                            Pylon::PixelType_RGB16planar}) {
+        const std::size_t sampleBytes = type == Pylon::PixelType_RGB8planar ? 1U : 2U;
+        const std::size_t stride = 2U * sampleBytes + 2U; // retain row padding
+        const std::size_t planeBytes = 2U * stride;
+        std::vector<std::uint8_t> data(planeBytes * 3U + 2U, 0xdeU);
+        for (std::size_t i = 0; i < 12U; ++i) {
+            const auto pos = (i / 4U) * planeBytes + (i % 4U / 2U) * stride + (i % 2U) * sampleBytes;
+            const auto code = i == 0U ? 0U : sampleBytes == 1U ? 10U + i : 2048U + i;
+            data[pos] = static_cast<std::uint8_t>(code);
+            if (sampleBytes == 2U) data[pos + 1U] = static_cast<std::uint8_t>(code >> 8U);
+        }
+        for (const std::size_t delivered : {std::size_t{1}, planeBytes - 1U, planeBytes,
+                 planeBytes + 1U, 2U * planeBytes, 2U * planeBytes + 1U, 3U * planeBytes,
+                 3U * planeBytes + 2U}) {
+            CameraStereoPartView part;
+            part.valid = part.hasStride = part.paddingReported = true;
+            part.data = data.data(); part.bytes = delivered; part.width = part.height = 2U;
+            part.stride = stride; part.padding = 2U; part.pixelType = type;
+            CameraCaptureFacts facts;
+            if (delivered < planeBytes * 3U)
+                facts.incomplete = CameraIncompleteImage{delivered, planeBytes * 3U};
+            const auto verify = [&](const GraphicsFrame& frame, const std::uint8_t* fixedBase) {
+                const auto& source = sourceById(frame, "source-image").payload;
+                const auto& image = imageById(frame, "image");
+                assert(source.partBytes.size() == 3U && source.layout.parts.size() == 3U);
+                assert(image.payload.width == 2 && image.payload.height == 2);
+                std::size_t total = 0U;
+                for (std::size_t n = 0; n < 3U; ++n) {
+                    const std::size_t start = n * planeBytes;
+                    const std::size_t count = start >= delivered ? 0U
+                        : n == 2U ? delivered - start : (std::min)(planeBytes, delivered - start);
+                    assert(source.partBytes[n].size() == count);
+                    total += count;
+                    if (count) {
+                        assert(std::memcmp(source.partBytes[n].data(), data.data() + start, count) == 0);
+                        if (fixedBase) assert(source.partBytes[n].data() == fixedBase + start);
+                    }
+                    const auto reader = frame.read(image.payload.channels[n]);
+                    for (int i = 0; i < 4; ++i) {
+                        const auto value = reader.value(i % 2, i / 2);
+                        const std::size_t offset = static_cast<std::size_t>(i / 2) * stride
+                            + static_cast<std::size_t>(i % 2) * sampleBytes;
+                        if (offset + sampleBytes <= count) {
+                            const auto k = n * 4U + static_cast<std::size_t>(i);
+                            const auto code = k == 0U ? 0U : sampleBytes == 1U ? 10U + k : 2048U + k;
+                            assert(value && *value == code);
+                        } else assert(!value);
+                    }
+                }
+                assert(total == delivered);
+                const auto& attrs = image.descriptor.capture.attributes;
+                if (facts.incomplete) {
+                    assert(attrs.find("incomplete")->integer == 1);
+                    assert(attrs.find("receivedBytes")->integer == static_cast<std::int64_t>(delivered));
+                    assert(attrs.find("expectedBytes")->integer == static_cast<std::int64_t>(3U * planeBytes));
+                } else assert(!attrs.find("incomplete"));
+            };
+            GraphicsLocalFrameContextSource storage;
+            GraphicsFrameBuilder builder(storage);
+            assert(adapter.convertImageViewToBuilder(part, builder, facts));
+            verify(publishValid(builder), nullptr);
+            FixedTestSource fixed(128U);
+            std::memcpy(fixed.data(), data.data(), delivered);
+            part.data = fixed.data();
+            GraphicsFrameBuilder fixedBuilder(fixed);
+            assert(adapter.addDirectImageViewToBuilder(part, fixedBuilder, facts));
+            verify(publishValid(fixedBuilder), fixed.data());
+        }
+    }
+}
+
 static void verifyMono8SignedAndCustomFormat(const PylonGraphicsFrameAdapter& adapter)
 {
     {
@@ -981,13 +1055,20 @@ static void verifyBottomUpSamples(const PylonGraphicsFrameAdapter& adapter)
     assert(original && !original->hasImage() && original->sourceComponents().size() == 1U);
     assert(refused && refused->reason == PylonImageRejection::Reason::UnsupportedFormat);
 
-    // A planar image without the bytes of its last plane keeps the original only.
+    // A planar image without the bytes of its last plane keeps both received planes readable.
     part = {};
     part.valid = true; part.data = planes; part.bytes = 8U; part.width = 2U; part.height = 2U;
     part.pixelType = Pylon::PixelType_RGB8planar;
     refused.reset();
     const auto short2 = adapter.convertImageViewFrame(part, planarStorage, 1114U, &refused);
-    assert(short2 && !short2->hasImage() && short2->sourceComponents().front().payload.partBytes[0].size() == 8U);
+    assert(short2 && short2->hasImage());
+    const auto& partialOriginal = short2->sourceComponents().front().payload;
+    assert(partialOriginal.partBytes.size() == 3U && partialOriginal.partBytes[0].size() == 4U
+        && partialOriginal.partBytes[1].size() == 4U && partialOriginal.partBytes[2].empty());
+    const auto& partialImage = imageById(*short2, "image");
+    assert(storedValue(short2->read(partialImage.payload.channels[0]), 1, 1) == 4.0);
+    assert(storedValue(short2->read(partialImage.payload.channels[1]), 1, 1) == 8.0);
+    assert(!short2->read(partialImage.payload.channels[2]).value(0, 0));
     assert(refused && refused->reason == PylonImageRejection::Reason::TruncatedBytes);
 }
 
@@ -2788,6 +2869,7 @@ int main(int argc, char** argv)
     verifyPackedFrameDelivery(adapter);
     verifyYuv422Delivery(adapter);
     verifyPlanarRgbDelivery(adapter);
+    verifyPartialPlanarRgbDelivery(adapter);
     verifyMono8SignedAndCustomFormat(adapter);
     verify2DMalformedParts(adapter);
     verifyBottomUpSamples(adapter);
