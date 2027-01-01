@@ -378,7 +378,7 @@ struct StereoRangeChoice
     return true;
 }
 
-/** The planes of a planar image as parts of one component, or nothing when a plane has no bytes. */
+/** Every declared planar slot, including a missing plane with no readable bytes. */
 [[nodiscard]] bool describePlanes(const CameraStereoPartView& part, GraphicsSampleComponentLayout& layout,
                                   std::vector<GraphicsSamplePartSource>& parts)
 {
@@ -388,15 +388,18 @@ struct StereoRangeChoice
     const auto stride = stereoStride(part, *rowBytes);
     if (part.height > kSizeMax / stride || planes > kSizeMax / (stride * part.height)) return false;
     const auto planeBytes = stride * part.height;
-    if (part.bytes <= (planes - 1U) * planeBytes) return false;
     std::vector<GraphicsSamplePartLayout> layouts;
     std::vector<GraphicsSamplePartSource> sources;
     layouts.reserve(planes);
     sources.reserve(planes);
     for (std::size_t index = 0; index < planes; ++index) {
         CameraStereoPartView plane = part;
-        plane.data = static_cast<const std::uint8_t*>(part.data) + index * planeBytes;
-        plane.bytes = (std::min)(planeBytes, part.bytes - index * planeBytes);
+        const auto offset = index * planeBytes;
+        const auto available = offset < part.bytes ? part.bytes - offset : 0U;
+        // Keep all received bytes, including reported padding following the last plane.
+        // Do not even form a pointer outside the received span for a missing plane.
+        plane.bytes = index + 1U == planes ? available : (std::min)(planeBytes, available);
+        plane.data = plane.bytes ? static_cast<const std::uint8_t*>(part.data) + offset : nullptr;
         plane.pixelType = Pylon::GetPlanePixelType(part.pixelType);
         plane.stride = stride;
         plane.hasStride = true;

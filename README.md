@@ -120,7 +120,7 @@ Every standard pylon 2D pixel format publishes one source component with the rep
 channels and read the stored samples directly: 8-bit Bayer keeps its mosaic pattern and
 CFA positions; Bayer10/12 preserve their CFA; 10/12-bit samples keep the camera's 16-bit
 words, gap-free `p` packing or two-samples-in-three-bytes `Packed` layout; YUV422 keeps
-its luma and chroma channels and row padding; RGB8planar keeps its three plane parts.
+its luma and chroma channels and row padding; RGB8/12/16planar keep their three plane parts even when a later plane has no received bytes. Existing samples remain readable, missing samples are unavailable rather than zero, and the original frame extent is retained.
 `Mono8signed` is published as PFNC `Mono8s` and its signed channel is readable. Row
 padding, continuous packed rows and plane offsets are described in the layout rather
 than rewritten. A format without a known standard layout, such as pylon's custom
